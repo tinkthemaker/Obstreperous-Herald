@@ -24,7 +24,7 @@ Turn noisy, overlapping RSS and Atom subscriptions into a calm daily Front Page 
 - **Offline-first PWA:** Background Web Worker delta sync into IndexedDB makes desktop, tablet, mobile, and iPhone Duo reading fast and available offline, with configurable swipe gestures and no push notifications.
 - **Self-hosted Go + SQLite:** Single static binary and single SQLite file (`edition.db`) with FreshRSS and OPML 2.0 import, first-run account onboarding, WebAuthn passkeys, and RFC 8628 device-code login for CLI tools.
 - **Optional AI:** RSS reading and Read It Later need no API key. Generated Front Pages, briefings, topics, and Previous Coverage use a configured LunaRoute key.
-- **Explicitly not shipped:** Twitter/X and Threads link imports are not built and must not be promised.
+- **Social link imports:** X, Threads, and LinkedIn link imports ship via the Feedback integration under **Settings -> Social**.
 
 ## Evidence on hand
 
