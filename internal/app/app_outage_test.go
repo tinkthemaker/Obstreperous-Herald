@@ -200,3 +200,36 @@ func TestScheduledAIJobsDoNotStackDuringAnOutage(t *testing.T) {
 		t.Errorf("edition jobs after the previous one finished = %d, want 1", n)
 	}
 }
+
+// The social scheduler checks far more often than its dedupe buckets change, so
+// it must not revive a sync that already failed for good in this bucket.
+func TestSocialSchedulerDoesNotReviveFailedJobs(t *testing.T) {
+	ctx := context.Background()
+	application, d, _ := newOutageTestApp(t)
+	if _, err := d.Exec(ctx, `INSERT INTO social_sources (platform, account_id, handle) VALUES ('bluesky', 'did:1', 'broken.example')`); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(socialFollowsInterval)
+	if err := application.enqueueDueSocialJobs(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	queued := countRows(t, d, `SELECT count(*) FROM jobs WHERE status = 'pending'`)
+	if queued != 2 {
+		t.Fatalf("social jobs queued = %d, want a timeline poll and a follows sync", queued)
+	}
+	if _, err := d.Exec(ctx, `UPDATE jobs SET status = 'failed', attempts = 5`); err != nil {
+		t.Fatal(err)
+	}
+	if err := application.enqueueDueSocialJobs(ctx, now.Add(socialSchedulerInterval)); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, d, `SELECT count(*) FROM jobs WHERE status = 'pending'`); n != 0 {
+		t.Fatalf("%d failed social jobs were revived within their dedupe bucket", n)
+	}
+	if err := application.enqueueDueSocialJobs(ctx, now.Add(socialFollowsInterval)); err != nil {
+		t.Fatal(err)
+	}
+	if n := countRows(t, d, `SELECT count(*) FROM jobs WHERE status = 'pending'`); n != 2 {
+		t.Fatalf("social jobs queued in the next bucket = %d, want 2", n)
+	}
+}

@@ -84,6 +84,18 @@ func NewQueue(d *db.DB) *Queue {
 // idempotent, except that a dead-lettered job with the same key is replaced by
 // the new one so a past failure cannot block the work forever.
 func (q *Queue) Enqueue(ctx context.Context, kind, dedupeKey string, payload any) error {
+	return q.enqueue(ctx, kind, dedupeKey, payload, true)
+}
+
+// EnqueueOnce is Enqueue without the revival: if any job with dedupeKey exists,
+// even a failed one, it does nothing. Schedulers that offer the same
+// time-bucketed key repeatedly use it so a job that failed for good stays
+// failed until the next bucket.
+func (q *Queue) EnqueueOnce(ctx context.Context, kind, dedupeKey string, payload any) error {
+	return q.enqueue(ctx, kind, dedupeKey, payload, false)
+}
+
+func (q *Queue) enqueue(ctx context.Context, kind, dedupeKey string, payload any, reviveFailed bool) error {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshal %s job payload: %w", kind, err)
@@ -95,7 +107,7 @@ func (q *Queue) Enqueue(ctx context.Context, kind, dedupeKey string, payload any
 		ON CONFLICT (dedupe_key) DO UPDATE SET
 			payload = excluded.payload, status = 'pending', attempts = 0, transient_attempts = 0,
 			last_error = NULL, run_after = excluded.run_after, created_at = excluded.created_at
-		WHERE jobs.status = 'failed'`, kind, dedupeKey, string(encoded), now, now)
+		WHERE jobs.status = 'failed' AND ?`, kind, dedupeKey, string(encoded), now, now, reviveFailed)
 	if err != nil {
 		return fmt.Errorf("enqueue %s job: %w", kind, err)
 	}

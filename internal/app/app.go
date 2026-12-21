@@ -971,13 +971,13 @@ func (a *App) enqueueDueSocialJobs(ctx context.Context, now time.Time) error {
 		}
 		if s.lastSyncedAt == nil || !s.lastSyncedAt.After(pollCutoff) {
 			dedupeKey := fmt.Sprintf("social_timeline_poll:%d:%d", s.id, pollBucket)
-			if err := a.Queue.Enqueue(ctx, service.JobKindSocialTimelinePoll, dedupeKey, socialSourcePayload{SourceID: s.id}); err != nil {
+			if err := a.Queue.EnqueueOnce(ctx, service.JobKindSocialTimelinePoll, dedupeKey, socialSourcePayload{SourceID: s.id}); err != nil {
 				return fmt.Errorf("enqueue social timeline poll for source %d: %w", s.id, err)
 			}
 		}
 		if (a.Social == nil || a.Social.HasFollows(s.platform)) && (s.followsSyncedAt == nil || !s.followsSyncedAt.After(followsCutoff)) {
 			dedupeKey := fmt.Sprintf("social_follows_sync:%d:%d", s.id, followsBucket)
-			if err := a.Queue.Enqueue(ctx, service.JobKindSocialFollowsSync, dedupeKey, socialSourcePayload{SourceID: s.id}); err != nil {
+			if err := a.Queue.EnqueueOnce(ctx, service.JobKindSocialFollowsSync, dedupeKey, socialSourcePayload{SourceID: s.id}); err != nil {
 				return fmt.Errorf("enqueue social follows sync for source %d: %w", s.id, err)
 			}
 		}
@@ -1037,7 +1037,7 @@ func (a *App) enqueueDueSocialJobs(ctx context.Context, now time.Time) error {
 	backlinkBucket := nowUTC.Unix() / int64(socialSchedulerInterval/time.Second)
 	for _, cu := range candidates {
 		dedupeKey := fmt.Sprintf("social_backlink_fetch:%s:%d", cu, backlinkBucket)
-		if err := a.Queue.Enqueue(ctx, service.JobKindSocialBacklink, dedupeKey, socialBacklinkPayload{CanonicalURL: cu}); err != nil {
+		if err := a.Queue.EnqueueOnce(ctx, service.JobKindSocialBacklink, dedupeKey, socialBacklinkPayload{CanonicalURL: cu}); err != nil {
 			return fmt.Errorf("enqueue backlink fetch for %q: %w", cu, err)
 		}
 	}
