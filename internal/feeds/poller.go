@@ -174,7 +174,7 @@ func (p *Poller) PollFeedNow(ctx context.Context, feedID int64) error {
 
 	newArticles := make([]pollNewArticle, 0, len(parsed.Items))
 	for _, item := range parsed.Items {
-		article, inserted, err := p.insertArticle(ctx, tx, feedID, feed.url, parsed.Link, item)
+		article, inserted, err := p.insertArticle(ctx, tx, feedID, feed.url, parsed.Link, usesRDFItemIDs(parsed), item)
 		if err != nil {
 			return err
 		}
@@ -341,7 +341,7 @@ type pollNewArticle struct {
 
 // insertArticle maps one feed item to an article row, inserting it unless the
 // feed already has an article with the same GUID.
-func (p *Poller) insertArticle(ctx context.Context, tx db.DBTX, feedID int64, feedURL string, feedLink string, item *gofeed.Item) (pollNewArticle, bool, error) {
+func (p *Poller) insertArticle(ctx context.Context, tx db.DBTX, feedID int64, feedURL string, feedLink string, rdfItemIDs bool, item *gofeed.Item) (pollNewArticle, bool, error) {
 	contentRaw := item.Content
 	if contentRaw == "" {
 		contentRaw = item.Description
@@ -389,6 +389,32 @@ func (p *Poller) insertArticle(ctx context.Context, tx db.DBTX, feedID int64, fe
 		publishedAtValue = db.FormatTime(now)
 	}
 	linkedJSON := db.JSONStrings(extractItemLinkedURLs(articleURL, item, contentHTML))
+
+	if legacyGUIDs := legacyArticleGUIDs(item, guid, contentRaw, rdfItemIDs); len(legacyGUIDs) > 0 {
+		var exists int
+		err := tx.QueryRow(ctx,
+			`SELECT 1 FROM articles WHERE feed_id = ? AND guid = ?`,
+			feedID, guid,
+		).Scan(&exists)
+		if errors.Is(err, db.ErrNoRows) {
+			var existingGUID string
+			err = tx.QueryRow(ctx, `
+				SELECT guid FROM articles
+				WHERE feed_id = ? AND guid IN (SELECT value FROM json_each(?))
+				ORDER BY id
+				LIMIT 1`,
+				feedID, db.JSONStrings(legacyGUIDs),
+			).Scan(&existingGUID)
+			if err == nil {
+				return pollNewArticle{}, false, p.updateExistingArticle(ctx, tx, feedID, existingGUID, title, contentHTML, contentText, linkedJSON, item.UpdatedParsed, now)
+			}
+			if !errors.Is(err, db.ErrNoRows) {
+				return pollNewArticle{}, false, fmt.Errorf("lookup legacy article %q: %w", guid, err)
+			}
+		} else if err != nil {
+			return pollNewArticle{}, false, fmt.Errorf("check article %q: %w", guid, err)
+		}
+	}
 
 	var articleID int64
 	err := tx.WriteQueryRow(ctx, `
@@ -455,6 +481,46 @@ func (p *Poller) updateExistingArticle(ctx context.Context, tx db.DBTX, feedID i
 		return fmt.Errorf("update article %q: %w", guid, err)
 	}
 	return nil
+}
+
+// usesRDFItemIDs reports whether feed is RSS 1.0, whose entries gofeed
+// identifies by rdf:about since v1.7.0. Before that they had no GUID.
+func usesRDFItemIDs(feed *gofeed.Feed) bool {
+	return feed.FeedType == "rss" && feed.FeedVersion == "1.0"
+}
+
+// legacyArticleGUIDs returns the keys gofeed v1.5.0 gave this entry when they
+// differ from guid, so upgraded feeds keep existing rows instead of inserting
+// duplicates. The link and content keys apply only to RSS 1.0: elsewhere an
+// entry may link to an older entry whose GUID is that link, and matching them
+// would drop the new one.
+func legacyArticleGUIDs(item *gofeed.Item, guid, contentRaw string, rdfItemIDs bool) []string {
+	var candidates []string
+	add := func(candidate string) {
+		if candidate == "" || candidate == guid {
+			return
+		}
+		for _, existing := range candidates {
+			if existing == candidate {
+				return
+			}
+		}
+		candidates = append(candidates, candidate)
+	}
+
+	if rdfItemIDs && item.GUID != "" && item.Link != "" {
+		add(item.Link)
+	}
+	if parsed, err := url.Parse(guid); err == nil {
+		if escaped := parsed.String(); escaped != "" && escaped != guid {
+			add(escaped)
+		}
+	}
+	if rdfItemIDs && item.GUID != "" && item.Link == "" {
+		sum := sha256.Sum256([]byte(item.Title + "\x00" + item.Link + "\x00" + contentRaw))
+		add(hex.EncodeToString(sum[:]))
+	}
+	return candidates
 }
 
 // atomRelatedTranslator preserves Atom entry <link rel="related"> hrefs on Item.Links.
