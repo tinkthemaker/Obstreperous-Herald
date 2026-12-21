@@ -58,6 +58,9 @@ const (
 	// queueErrorBackoff is how long a worker waits after an infrastructure
 	// error before polling again, so a transient database outage does not spin.
 	queueErrorBackoff = time.Second
+	// staleRecoveryStagger separates requeued jobs that were interrupted while
+	// running, so a crash-looping job dead-letters without dragging siblings down.
+	staleRecoveryStagger = 30 * time.Second
 )
 
 // Queue is a SQLite-backed job queue. It is safe for concurrent use.
@@ -406,27 +409,73 @@ func (q *Queue) PendingCount(ctx context.Context) (int64, error) {
 
 // RecoverStaleRunning resets jobs stranded in 'running' by a crash or kill, so
 // a fresh queue process runs them again. Each recovery counts as an attempt and
-// dead-letters jobs that reach maxAttempts. It returns how many rows were
-// updated.
+// dead-letters jobs that reach maxAttempts. Surviving jobs are staggered apart
+// so a single crash-looping job dead-letters before healthy siblings are
+// retried. It returns how many rows were updated.
 func (q *Queue) RecoverStaleRunning(ctx context.Context) (int64, error) {
-	res, err := q.db.Exec(ctx, `
-		UPDATE jobs
-		SET attempts = attempts + 1,
-		    status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END,
-		    run_after = ?,
-		    last_error = CASE
-		        WHEN attempts + 1 >= ? THEN COALESCE(NULLIF(last_error, ''), 'job interrupted while running')
-		        ELSE last_error
-		    END
-		WHERE status = 'running'`, maxAttempts, db.FormatTime(q.now()), maxAttempts)
+	tx, err := q.db.Begin(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("recover stale running jobs: %w", err)
+		return 0, fmt.Errorf("begin recover stale running jobs: %w", err)
 	}
-	recovered, err := res.RowsAffected()
+	defer func() { _ = tx.Rollback() }()
+
+	type staleJob struct {
+		id       int64
+		attempts int64
+	}
+	rows, err := tx.Query(ctx, `SELECT id, attempts FROM jobs WHERE status = 'running' ORDER BY id`)
 	if err != nil {
-		return 0, fmt.Errorf("recover stale running jobs: %w", err)
+		return 0, fmt.Errorf("query stale running jobs: %w", err)
 	}
-	return recovered, nil
+	var stale []staleJob
+	for rows.Next() {
+		var j staleJob
+		if err := rows.Scan(&j.id, &j.attempts); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan stale running job: %w", err)
+		}
+		stale = append(stale, j)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("iterate stale running jobs: %w", err)
+	}
+	rows.Close()
+	if len(stale) == 0 {
+		return 0, nil
+	}
+
+	now := q.now()
+	pendingIdx := 0
+	for _, j := range stale {
+		nextAttempts := j.attempts + 1
+		if nextAttempts >= maxAttempts {
+			if _, err := tx.Exec(ctx, `
+				UPDATE jobs
+				SET status = 'failed',
+				    attempts = ?,
+				    run_after = ?,
+				    last_error = COALESCE(NULLIF(last_error, ''), 'job interrupted while running')
+				WHERE id = ?`, nextAttempts, db.FormatTime(now), j.id); err != nil {
+				return 0, fmt.Errorf("dead-letter stale running job %d: %w", j.id, err)
+			}
+			continue
+		}
+		runAfter := now.Add(time.Duration(pendingIdx) * staleRecoveryStagger)
+		pendingIdx++
+		if _, err := tx.Exec(ctx, `
+			UPDATE jobs
+			SET status = 'pending',
+			    attempts = ?,
+			    run_after = ?
+			WHERE id = ?`, nextAttempts, db.FormatTime(runAfter), j.id); err != nil {
+			return 0, fmt.Errorf("requeue stale running job %d: %w", j.id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit recover stale running jobs: %w", err)
+	}
+	return int64(len(stale)), nil
 }
 
 // RetryFailed gives dead-lettered jobs a fresh start and returns how many it

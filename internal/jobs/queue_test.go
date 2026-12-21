@@ -635,6 +635,135 @@ func TestRecoverStaleRunningDeadLettersAtMaxAttempts(t *testing.T) {
 	}
 }
 
+// TestRecoverStaleRunningStaggersBatchToIsolateCrashLoop proves that when
+// multiple jobs are stranded in 'running', staggering their run_after isolates
+// a crash-looping lower-ID job so it dead-letters without exhausting healthy
+// siblings' attempts.
+func TestRecoverStaleRunningStaggersBatchToIsolateCrashLoop(t *testing.T) {
+	d := db.NewTestDB(t)
+	q := NewQueue(d)
+	ctx := testContext(t)
+
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	q.now = func() time.Time { return now }
+
+	mustEnqueue(t, q, ctx, KindHydrate, "crash-fatal", queueTestPayload{Label: "fatal"})
+	mustEnqueue(t, q, ctx, KindHydrate, "crash-healthy", queueTestPayload{Label: "healthy"})
+
+	if _, err := d.Exec(ctx, `UPDATE jobs SET status = 'running'`); err != nil {
+		t.Fatalf("seed running jobs: %v", err)
+	}
+
+	var fatalID, healthyID int64
+	if err := d.QueryRow(ctx, `SELECT id FROM jobs WHERE dedupe_key = 'crash-fatal'`).Scan(&fatalID); err != nil {
+		t.Fatalf("read fatal id: %v", err)
+	}
+	if err := d.QueryRow(ctx, `SELECT id FROM jobs WHERE dedupe_key = 'crash-healthy'`).Scan(&healthyID); err != nil {
+		t.Fatalf("read healthy id: %v", err)
+	}
+	if fatalID >= healthyID {
+		t.Fatalf("expected fatalID (%d) < healthyID (%d)", fatalID, healthyID)
+	}
+
+	// Simulate 5 crashes of the fatal job, advancing 5s per restart (within the
+	// 30s stagger window separating the healthy sibling).
+	for crash := 1; crash <= maxAttempts; crash++ {
+		if crash > 1 {
+			now = now.Add(5 * time.Second)
+		}
+		recovered, err := q.RecoverStaleRunning(ctx)
+		if err != nil {
+			t.Fatalf("crash %d RecoverStaleRunning: %v", crash, err)
+		}
+		wantRecovered := int64(1)
+		if crash == 1 {
+			wantRecovered = 2
+		}
+		if recovered != wantRecovered {
+			t.Fatalf("crash %d RecoverStaleRunning = %d, want %d", crash, recovered, wantRecovered)
+		}
+
+		if crash < maxAttempts {
+			job, ok, err := q.claim(ctx)
+			if err != nil {
+				t.Fatalf("crash %d claim: %v", crash, err)
+			}
+			if !ok {
+				t.Fatalf("crash %d claim = false, want fatal job claimed", crash)
+			}
+			if job.id != fatalID {
+				t.Fatalf("crash %d claimed job %d, want fatal job %d", crash, job.id, fatalID)
+			}
+		}
+	}
+
+	var (
+		fatalStatus     string
+		fatalAttempts   int
+		fatalLastError  string
+		healthyStatus   string
+		healthyAttempts int
+	)
+	if err := d.QueryRow(ctx, `
+		SELECT status, attempts, COALESCE(last_error, '') FROM jobs WHERE id = ?`, fatalID,
+	).Scan(&fatalStatus, &fatalAttempts, &fatalLastError); err != nil {
+		t.Fatalf("read fatal job: %v", err)
+	}
+	if fatalStatus != "failed" || fatalAttempts != maxAttempts || fatalLastError != "job interrupted while running" {
+		t.Fatalf("fatal job = (status=%q, attempts=%d, last_error=%q), want (\"failed\", %d, \"job interrupted while running\")",
+			fatalStatus, fatalAttempts, fatalLastError, maxAttempts)
+	}
+
+	if err := d.QueryRow(ctx, `
+		SELECT status, attempts FROM jobs WHERE id = ?`, healthyID,
+	).Scan(&healthyStatus, &healthyAttempts); err != nil {
+		t.Fatalf("read healthy job: %v", err)
+	}
+	if healthyStatus != "pending" || healthyAttempts != 1 {
+		t.Fatalf("healthy job = (status=%q, attempts=%d), want (\"pending\", 1)", healthyStatus, healthyAttempts)
+	}
+
+	var ranHealthy atomic.Bool
+	q.Register(KindHydrate, func(ctx context.Context, payload []byte) error {
+		var p queueTestPayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return err
+		}
+		if p.Label != "healthy" {
+			return fmt.Errorf("unexpected job payload: %+v", p)
+		}
+		ranHealthy.Store(true)
+		return nil
+	})
+
+	// Still inside the stagger window: nothing runs yet.
+	ran, err := q.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce inside stagger window: %v", err)
+	}
+	if ran {
+		t.Fatal("RunOnce ran healthy job before its staggered run_after")
+	}
+
+	// Once the staggered run_after arrives, the healthy sibling succeeds.
+	now = time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC).Add(staleRecoveryStagger)
+	ran, err = q.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce after stagger window: %v", err)
+	}
+	if !ran || !ranHealthy.Load() {
+		t.Fatalf("expected healthy job to run and succeed (ran=%v, ranHealthy=%v)", ran, ranHealthy.Load())
+	}
+	if err := d.QueryRow(ctx, `
+		SELECT status, attempts FROM jobs WHERE id = ?`, healthyID,
+	).Scan(&healthyStatus, &healthyAttempts); err != nil {
+		t.Fatalf("read completed healthy job: %v", err)
+	}
+	if healthyStatus != "done" || healthyAttempts != 1 {
+		t.Fatalf("completed healthy job = (status=%q, attempts=%d), want (\"done\", 1)", healthyStatus, healthyAttempts)
+	}
+}
+
 // TestRunRecoversFromHandlerPanic proves a panicking handler records a
 // permanent failure (not transient), dead-letters after 5 attempts, and leaves
 // the worker running to process subsequent jobs.
