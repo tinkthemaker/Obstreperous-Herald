@@ -222,7 +222,7 @@ func TestMigrateIsIdempotentAndCreatesSchema(t *testing.T) {
 		"001_init.sql", "002_custom_topics.sql", "003_editions_and_coverage.sql",
 		"004_prompt_settings.sql", "005_read_it_later.sql", "006_feed_unsubscribe.sql",
 		"007_auth_passkeys_device_codes.sql", "008_social_voices_and_links.sql",
-		"009_feedback_social_integration.sql",
+		"009_feedback_social_integration.sql", "010_job_retries.sql",
 	}
 	if len(versions) != len(wantVersions) {
 		t.Fatalf("applied migrations = %v, want %v", versions, wantVersions)
@@ -845,7 +845,7 @@ func TestSchemaColumnInventory(t *testing.T) {
 		"article_topics": {"article_id", "topic_id", "confidence", "assigned_at"},
 		"feedback":       {"id", "target_type", "target_id", "value", "created_at", "updated_at"},
 		"article_scores": {"article_id", "affinity_score", "is_dimmed", "updated_at"},
-		"jobs":           {"id", "kind", "dedupe_key", "payload", "status", "attempts", "run_after", "last_error", "created_at"},
+		"jobs":           {"id", "kind", "dedupe_key", "payload", "status", "attempts", "run_after", "last_error", "created_at", "transient_attempts"},
 		"editions":       {"id", "cadence", "title", "period_start", "period_end", "summary_md", "summary_html", "source_article_count", "created_at"},
 		"edition_topic_briefs": {
 			"id", "edition_id", "topic_id", "topic_name", "topic_slug", "topic_source",

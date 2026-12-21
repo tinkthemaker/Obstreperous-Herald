@@ -5,6 +5,8 @@
 // whose one connection serializes writers, so several workers can drain the
 // queue without running the same row twice. A job whose handler fails is
 // retried with exponential backoff and dead-lettered after five attempts.
+// Transient failures, such as an AI provider outage, are counted separately
+// and retried for up to a week.
 package jobs
 
 import (
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/obra/edition/internal/db"
+	"github.com/obra/edition/internal/model"
 )
 
 // Job kinds consumed by Edition's background pipeline.
@@ -41,6 +44,11 @@ const (
 	retryBaseDelay = time.Second
 	// retryMaxDelay caps the exponential backoff.
 	retryMaxDelay = time.Hour
+	// transientBaseDelay is the first retry delay after a transient failure.
+	transientBaseDelay = 30 * time.Second
+	// transientRetryWindow is how long after creation a job keeps retrying
+	// transient failures. It outlasts a weekly provider usage limit.
+	transientRetryWindow = 7 * 24 * time.Hour
 	// idlePollInterval is how long an idle worker waits before polling again.
 	idlePollInterval = 50 * time.Millisecond
 	// bookkeepingTimeout bounds status writes made after a handler returns, so
@@ -55,31 +63,54 @@ const (
 type Queue struct {
 	db *db.DB
 
+	// now is the clock; tests replace it to simulate long outages.
+	now func() time.Time
+
 	mu       sync.RWMutex
 	handlers map[string]func(ctx context.Context, payload []byte) error
+	// held is a JSON array of kinds whose delayed jobs are not claimed.
+	held string
 }
 
 // NewQueue returns a queue backed by d.
 func NewQueue(d *db.DB) *Queue {
 	return &Queue{
 		db:       d,
+		now:      func() time.Time { return time.Now().UTC() },
 		handlers: make(map[string]func(ctx context.Context, payload []byte) error),
+		held:     "[]",
 	}
 }
 
 // Enqueue inserts a pending job. An empty dedupeKey is stored as SQL NULL, so
-// it never collides with another job; a non-empty dedupeKey makes the insert
-// idempotent through ON CONFLICT DO NOTHING.
+// it never collides with another job. A non-empty dedupeKey makes the insert
+// idempotent, except that a dead-lettered job with the same key is replaced by
+// the new one so a past failure cannot block the work forever.
 func (q *Queue) Enqueue(ctx context.Context, kind, dedupeKey string, payload any) error {
+	return q.enqueue(ctx, kind, dedupeKey, payload, true)
+}
+
+// EnqueueOnce is Enqueue without the revival: if any job with dedupeKey exists,
+// even a failed one, it does nothing. Schedulers that offer the same
+// time-bucketed key repeatedly use it so a job that failed for good stays
+// failed until the next bucket.
+func (q *Queue) EnqueueOnce(ctx context.Context, kind, dedupeKey string, payload any) error {
+	return q.enqueue(ctx, kind, dedupeKey, payload, false)
+}
+
+func (q *Queue) enqueue(ctx context.Context, kind, dedupeKey string, payload any, reviveFailed bool) error {
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("marshal %s job payload: %w", kind, err)
 	}
-	now := db.Now()
+	now := db.FormatTime(q.now())
 	_, err = q.db.Exec(ctx, `
 		INSERT INTO jobs (kind, dedupe_key, payload, run_after, created_at)
 		VALUES (?, NULLIF(?, ''), ?, ?, ?)
-		ON CONFLICT (dedupe_key) DO NOTHING`, kind, dedupeKey, string(encoded), now, now)
+		ON CONFLICT (dedupe_key) DO UPDATE SET
+			payload = excluded.payload, status = 'pending', attempts = 0, transient_attempts = 0,
+			last_error = NULL, run_after = excluded.run_after, created_at = excluded.created_at
+		WHERE jobs.status = 'failed' AND ?`, kind, dedupeKey, string(encoded), now, now, reviveFailed)
 	if err != nil {
 		return fmt.Errorf("enqueue %s job: %w", kind, err)
 	}
@@ -109,6 +140,18 @@ type claimedJob struct {
 	payload []byte
 }
 
+// HoldDelayed leaves jobs of kinds that have been through a transient failure
+// waiting instead of running them. A process that cannot do the work uses it to
+// keep them for one that can. Call it before the queue is shared.
+func (q *Queue) HoldDelayed(kinds ...string) error {
+	encoded, err := json.Marshal(append([]string{}, kinds...))
+	if err != nil {
+		return fmt.Errorf("marshal held job kinds: %w", err)
+	}
+	q.held = string(encoded)
+	return nil
+}
+
 // claim marks the oldest runnable pending job running and returns it. The
 // single UPDATE ... RETURNING statement is the whole claim: it executes on the
 // write pool, whose single connection serializes claims, so two workers can
@@ -124,10 +167,11 @@ func (q *Queue) claim(ctx context.Context) (claimedJob, bool, error) {
 		WHERE id = (
 			SELECT id FROM jobs
 			WHERE status = 'pending' AND run_after <= ?
+			  AND (transient_attempts = 0 OR kind NOT IN (SELECT value FROM json_each(?)))
 			ORDER BY id
 			LIMIT 1
 		)
-		RETURNING id, kind, payload`, db.Now()).Scan(&job.id, &job.kind, &payload)
+		RETURNING id, kind, payload`, db.FormatTime(q.now()), q.held).Scan(&job.id, &job.kind, &payload)
 	if errors.Is(err, db.ErrNoRows) {
 		return claimedJob{}, false, nil
 	}
@@ -141,6 +185,8 @@ func (q *Queue) claim(ctx context.Context) (claimedJob, bool, error) {
 // RunOnce claims and runs at most one pending job. The bool reports whether a
 // job was claimed. Handler failures are recorded on the job and reported as
 // (true, nil); only claim or status-write infrastructure errors are returned.
+// A failure while ctx is canceled means the server is stopping, so the job is
+// released without counting an attempt.
 func (q *Queue) RunOnce(ctx context.Context) (bool, error) {
 	job, ok, err := q.claim(ctx)
 	if err != nil {
@@ -153,6 +199,12 @@ func (q *Queue) RunOnce(ctx context.Context) (bool, error) {
 	if err := q.invoke(ctx, job); err != nil {
 		bookkeepingCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingTimeout)
 		defer cancel()
+		if ctx.Err() != nil {
+			if err := q.release(bookkeepingCtx, job.id); err != nil {
+				return false, err
+			}
+			return true, nil
+		}
 		if err := q.recordFailure(bookkeepingCtx, job.id, err); err != nil {
 			return false, err
 		}
@@ -184,10 +236,19 @@ func (q *Queue) markDone(ctx context.Context, id int64) error {
 	return nil
 }
 
+// release returns an interrupted job to 'pending' so the next start runs it.
+func (q *Queue) release(ctx context.Context, id int64) error {
+	if _, err := q.db.Exec(ctx, `UPDATE jobs SET status = 'pending' WHERE id = ?`, id); err != nil {
+		return fmt.Errorf("release job %d: %w", id, err)
+	}
+	return nil
+}
+
 // recordFailure records a failed attempt. It reads, increments, and writes the
 // attempt count in one write transaction: below maxAttempts the job returns to
 // 'pending' with exponential backoff, and at maxAttempts it is dead-lettered
-// as 'failed'.
+// as 'failed'. Transient failures use their own counter and are dead-lettered
+// only once the job is also older than transientRetryWindow.
 func (q *Queue) recordFailure(ctx context.Context, id int64, cause error) error {
 	tx, err := q.db.Begin(ctx)
 	if err != nil {
@@ -195,10 +256,11 @@ func (q *Queue) recordFailure(ctx context.Context, id int64, cause error) error 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	var attempts int64
-	var runAfter time.Time
-	if err := tx.QueryRow(ctx, `SELECT attempts, run_after FROM jobs WHERE id = ?`, id).
-		Scan(&attempts, db.ScanTime(&runAfter)); err != nil {
+	var attempts, transientAttempts int64
+	var createdAt time.Time
+	if err := tx.QueryRow(ctx, `
+		SELECT attempts, transient_attempts, created_at FROM jobs WHERE id = ?`, id).
+		Scan(&attempts, &transientAttempts, db.ScanTime(&createdAt)); err != nil {
 		if errors.Is(err, db.ErrNoRows) {
 			// The handler deleted its own job; there is nothing left to record.
 			// Postgres' queue treated the missing row as a no-op too.
@@ -207,19 +269,32 @@ func (q *Queue) recordFailure(ctx context.Context, id int64, cause error) error 
 		return fmt.Errorf("read job %d attempts: %w", id, err)
 	}
 
-	nextAttempts := attempts + 1
-	nextStatus := "pending"
-	nextRunAfter := db.FormatTime(runAfter)
-	if nextAttempts >= maxAttempts {
-		nextStatus = "failed"
+	now := q.now()
+	var delay time.Duration
+	var exhausted bool
+	if model.IsTransient(cause) {
+		delay = retryBackoff(transientBaseDelay, transientAttempts)
+		transientAttempts++
+		exhausted = transientAttempts >= maxAttempts && now.Sub(createdAt) >= transientRetryWindow
 	} else {
-		nextRunAfter = db.FormatTime(time.Now().UTC().Add(retryBackoff(attempts)))
+		delay = retryBackoff(retryBaseDelay, attempts)
+		attempts++
+		exhausted = attempts >= maxAttempts
+	}
+
+	nextStatus := "pending"
+	nextRunAfter := db.FormatTime(now.Add(delay))
+	if exhausted {
+		nextStatus = "failed"
+		// Retention keeps a finished job for a while after run_after, so this
+		// leaves time to revive it.
+		nextRunAfter = db.FormatTime(now)
 	}
 
 	if _, err := tx.Exec(ctx, `
 		UPDATE jobs
-		SET attempts = ?, last_error = ?, status = ?, run_after = ?
-		WHERE id = ?`, nextAttempts, cause.Error(), nextStatus, nextRunAfter, id); err != nil {
+		SET attempts = ?, transient_attempts = ?, last_error = ?, status = ?, run_after = ?
+		WHERE id = ?`, attempts, transientAttempts, cause.Error(), nextStatus, nextRunAfter, id); err != nil {
 		return fmt.Errorf("record failure for job %d: %w", id, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -229,11 +304,11 @@ func (q *Queue) recordFailure(ctx context.Context, id int64, cause error) error 
 }
 
 // retryBackoff returns the delay before re-running a job that has already
-// failed attempts times. The delay doubles from retryBaseDelay per failure and
-// stops growing at retryMaxDelay. The loop avoids shifting, so no overflow is
+// failed attempts times. The delay doubles from base per failure and stops
+// growing at retryMaxDelay. The loop avoids shifting, so no overflow is
 // possible.
-func retryBackoff(attempts int64) time.Duration {
-	delay := retryBaseDelay
+func retryBackoff(base time.Duration, attempts int64) time.Duration {
+	delay := base
 	for i := int64(0); i < attempts && delay < retryMaxDelay; i++ {
 		delay *= 2
 	}
@@ -244,9 +319,10 @@ func retryBackoff(attempts int64) time.Duration {
 }
 
 // Run drains the queue with workers concurrent goroutines. Jobs stranded in
-// 'running' by a previous process are released first. A transient
-// infrastructure error backs off that worker instead of stopping the queue,
-// and Run returns nil when ctx is canceled.
+// 'running' by a previous process are released first, and jobs delayed by a
+// transient failure become due, because a restart is how an operator applies a
+// new provider key. A transient infrastructure error backs off that worker
+// instead of stopping the queue, and Run returns nil when ctx is canceled.
 func (q *Queue) Run(ctx context.Context, workers int) error {
 	if workers < 1 {
 		workers = 1
@@ -259,6 +335,9 @@ func (q *Queue) Run(ctx context.Context, workers int) error {
 		slog.Warn("job queue: recover stale running jobs", "error", err)
 	} else if stale > 0 {
 		slog.Info("job queue: recovered stale running jobs", "count", stale)
+	}
+	if err := q.resumeDelayed(ctx); err != nil {
+		slog.Warn("job queue: resume delayed jobs", "error", err)
 	}
 
 	var wg sync.WaitGroup
@@ -295,6 +374,18 @@ func (q *Queue) Run(ctx context.Context, workers int) error {
 	return nil
 }
 
+// resumeDelayed makes jobs that have been through a transient failure runnable
+// now. It keeps their attempt counts.
+func (q *Queue) resumeDelayed(ctx context.Context) error {
+	now := db.FormatTime(q.now())
+	if _, err := q.db.Exec(ctx, `
+		UPDATE jobs SET run_after = ?
+		WHERE status = 'pending' AND transient_attempts > 0 AND run_after > ?`, now, now); err != nil {
+		return fmt.Errorf("resume delayed jobs: %w", err)
+	}
+	return nil
+}
+
 // PendingCount reports how many jobs are waiting to run.
 func (q *Queue) PendingCount(ctx context.Context) (int64, error) {
 	var count int64
@@ -310,7 +401,7 @@ func (q *Queue) RecoverStaleRunning(ctx context.Context) (int64, error) {
 	res, err := q.db.Exec(ctx, `
 		UPDATE jobs
 		SET status = 'pending', run_after = ?
-		WHERE status = 'running'`, db.Now())
+		WHERE status = 'running'`, db.FormatTime(q.now()))
 	if err != nil {
 		return 0, fmt.Errorf("recover stale running jobs: %w", err)
 	}
@@ -319,4 +410,87 @@ func (q *Queue) RecoverStaleRunning(ctx context.Context) (int64, error) {
 		return 0, fmt.Errorf("recover stale running jobs: %w", err)
 	}
 	return recovered, nil
+}
+
+// RetryFailed gives dead-lettered jobs a fresh start and returns how many it
+// revived by kind. An empty kind selects every kind, kinds in except are left
+// alone, and dryRun only counts. Jobs with the same kind and payload describe
+// the same work, so only the newest failed one is revived, and none is if such
+// a job is already waiting or running. The superseded failed jobs are deleted.
+func (q *Queue) RetryFailed(ctx context.Context, kind string, dryRun bool, except ...string) (map[string]int64, error) {
+	excluded, err := json.Marshal(append([]string{}, except...))
+	if err != nil {
+		return nil, fmt.Errorf("marshal excluded job kinds: %w", err)
+	}
+	args := []any{kind, kind, string(excluded)}
+
+	tx, err := q.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin retry failed jobs: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	counts, err := countRetryable(ctx, tx, args)
+	if err != nil {
+		return nil, err
+	}
+	if dryRun {
+		return counts, nil
+	}
+
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM jobs
+		WHERE `+selectedFailedJobs+` AND NOT `+newestUnqueuedFailure, args...); err != nil {
+		return nil, fmt.Errorf("delete superseded failed jobs: %w", err)
+	}
+	now := db.FormatTime(q.now())
+	if _, err := tx.Exec(ctx, `
+		UPDATE jobs
+		SET status = 'pending', attempts = 0, transient_attempts = 0, last_error = NULL,
+			run_after = ?, created_at = ?
+		WHERE `+selectedFailedJobs, append([]any{now, now}, args...)...); err != nil {
+		return nil, fmt.Errorf("revive failed jobs: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit retry failed jobs: %w", err)
+	}
+	return counts, nil
+}
+
+const (
+	// selectedFailedJobs matches the failed jobs RetryFailed was asked about.
+	// Its parameters are the kind twice and a JSON array of excluded kinds.
+	selectedFailedJobs = `(status = 'failed' AND (? = '' OR kind = ?)
+		AND kind NOT IN (SELECT value FROM json_each(?)))`
+	// newestUnqueuedFailure matches the newest failed job for its work when no
+	// waiting or running job already covers it.
+	newestUnqueuedFailure = `(id IN (SELECT max(id) FROM jobs WHERE status = 'failed' GROUP BY kind, payload)
+		AND NOT EXISTS (SELECT 1 FROM jobs active
+			WHERE active.status IN ('pending', 'running')
+			  AND active.kind = jobs.kind AND active.payload = jobs.payload))`
+)
+
+// countRetryable counts the failed jobs RetryFailed would revive by kind.
+func countRetryable(ctx context.Context, tx db.DBTX, args []any) (map[string]int64, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT kind, count(*) FROM jobs
+		WHERE `+selectedFailedJobs+` AND `+newestUnqueuedFailure+`
+		GROUP BY kind`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("count failed jobs: %w", err)
+	}
+	defer rows.Close()
+	counts := make(map[string]int64)
+	for rows.Next() {
+		var jobKind string
+		var count int64
+		if err := rows.Scan(&jobKind, &count); err != nil {
+			return nil, fmt.Errorf("scan failed job count: %w", err)
+		}
+		counts[jobKind] = count
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("count failed jobs: %w", err)
+	}
+	return counts, nil
 }

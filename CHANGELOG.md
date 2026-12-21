@@ -2,6 +2,14 @@
 
 All notable user-facing changes to Edition are documented here. **Settings -> Releases** renders these release notes directly from this file, including offline.
 
+## 2026-12-21: Background Work Survives AI Outages
+
+### Added
+- **`edition retry-jobs`:** Gives background jobs that failed for good a fresh start, so articles left ungrouped by an earlier AI outage can be grouped. Use `--kind` to pick one kind of job and `--dry-run` to only count them.
+
+### Fixed
+- **Lost work during AI outages:** Edition used to give up on an article after about 15 seconds of AI provider trouble and never grouped it into stories or topics. It now keeps trying for up to 7 days, including when a key is rejected or a quota runs out, and retries right away after a restart.
+
 ## 2026-12-19: v2026.12.19 - Agent CLI, Hybrid Search, Retention Cleanup, OIDC, Pluggable AI, and Image Viewer
 
 ### Added

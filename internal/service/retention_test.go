@@ -632,9 +632,9 @@ func TestRetentionPruneDryRunMatchesRealRunAndLeavesDBUntouched(t *testing.T) {
 
 	insertJob := func(kind, status string, created time.Time) int64 {
 		return insertID(t, d, `
-			INSERT INTO jobs (kind, status, payload, created_at)
-			VALUES (?, ?, '{}', ?) RETURNING id`,
-			kind, status, db.FormatTime(created))
+			INSERT INTO jobs (kind, status, payload, created_at, run_after)
+			VALUES (?, ?, '{}', ?, ?) RETURNING id`,
+			kind, status, db.FormatTime(created), db.FormatTime(created))
 	}
 	doneOldJob := insertJob("done_old", "done", old8d)
 	failedOldJob := insertJob("failed_old", "failed", old8d)

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -399,6 +400,11 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 		aiReady:          aiReady,
 	}
 	application.registerHandlers()
+	if !aiReady {
+		if err := queue.HoldDelayed(AIJobKinds...); err != nil {
+			return nil, err
+		}
+	}
 
 	if !auth.Enabled() {
 		slog.Info("authentication disabled: set EDITION_PASSWORD or EDITION_PASSWORD_HASH to require login")
@@ -721,10 +727,29 @@ func editionEmptyContent(err error) bool {
 	return errors.Is(err, clustering.ErrEditionEmpty)
 }
 
+// AIJobKinds lists the job kinds that need an AI provider. Without one, a fresh
+// job of these kinds finishes without doing anything, and one delayed by an
+// outage waits.
+var AIJobKinds = []string{
+	jobs.KindEmbed,
+	jobs.KindStoryCluster,
+	jobs.KindClusterOverview,
+	jobs.KindTopicAssign,
+	jobs.KindTopicDiscover,
+	jobs.KindTopicBackfill,
+	jobs.KindEditionGenerate,
+	service.JobKindSocialEmbedPost,
+	service.JobKindSocialClusterPost,
+}
+
 // registerAIHandler installs an AI-backed handler that no-ops when the app has
 // no AI provider configured. Jobs left over from an import or from a server
 // that previously had a key then finish cleanly instead of dead-lettering.
+// It panics if kind is missing from AIJobKinds.
 func (a *App) registerAIHandler(kind string, fn func(ctx context.Context, payload []byte) error) {
+	if !slices.Contains(AIJobKinds, kind) {
+		panic(fmt.Sprintf("AI job kind %q is missing from AIJobKinds", kind))
+	}
 	a.Queue.Register(kind, func(ctx context.Context, payload []byte) error {
 		if !a.aiReady {
 			return nil
@@ -971,13 +996,13 @@ func (a *App) enqueueDueSocialJobs(ctx context.Context, now time.Time) error {
 		}
 		if s.lastSyncedAt == nil || !s.lastSyncedAt.After(pollCutoff) {
 			dedupeKey := fmt.Sprintf("social_timeline_poll:%d:%d", s.id, pollBucket)
-			if err := a.Queue.Enqueue(ctx, service.JobKindSocialTimelinePoll, dedupeKey, socialSourcePayload{SourceID: s.id}); err != nil {
+			if err := a.Queue.EnqueueOnce(ctx, service.JobKindSocialTimelinePoll, dedupeKey, socialSourcePayload{SourceID: s.id}); err != nil {
 				return fmt.Errorf("enqueue social timeline poll for source %d: %w", s.id, err)
 			}
 		}
 		if (a.Social == nil || a.Social.HasFollows(s.platform)) && (s.followsSyncedAt == nil || !s.followsSyncedAt.After(followsCutoff)) {
 			dedupeKey := fmt.Sprintf("social_follows_sync:%d:%d", s.id, followsBucket)
-			if err := a.Queue.Enqueue(ctx, service.JobKindSocialFollowsSync, dedupeKey, socialSourcePayload{SourceID: s.id}); err != nil {
+			if err := a.Queue.EnqueueOnce(ctx, service.JobKindSocialFollowsSync, dedupeKey, socialSourcePayload{SourceID: s.id}); err != nil {
 				return fmt.Errorf("enqueue social follows sync for source %d: %w", s.id, err)
 			}
 		}
@@ -1037,7 +1062,7 @@ func (a *App) enqueueDueSocialJobs(ctx context.Context, now time.Time) error {
 	backlinkBucket := nowUTC.Unix() / int64(socialSchedulerInterval/time.Second)
 	for _, cu := range candidates {
 		dedupeKey := fmt.Sprintf("social_backlink_fetch:%s:%d", cu, backlinkBucket)
-		if err := a.Queue.Enqueue(ctx, service.JobKindSocialBacklink, dedupeKey, socialBacklinkPayload{CanonicalURL: cu}); err != nil {
+		if err := a.Queue.EnqueueOnce(ctx, service.JobKindSocialBacklink, dedupeKey, socialBacklinkPayload{CanonicalURL: cu}); err != nil {
 			return fmt.Errorf("enqueue backlink fetch for %q: %w", cu, err)
 		}
 	}
@@ -1085,9 +1110,25 @@ func (a *App) maybeDiscoverInitialTopics(ctx context.Context) {
 	}
 }
 
+// hasUnfinishedJob reports whether a job of kind is waiting or running. During
+// a long AI outage it keeps scheduled jobs from stacking up and then all
+// running, and costing money, at once.
+func (a *App) hasUnfinishedJob(ctx context.Context, kind string) (bool, error) {
+	var unfinished bool
+	if err := a.DB.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = ? AND status IN ('pending', 'running'))`,
+		kind).Scan(&unfinished); err != nil {
+		return false, fmt.Errorf("check unfinished %s job: %w", kind, err)
+	}
+	return unfinished, nil
+}
+
 // enqueueTopicDiscovery queues one topic discovery job for the configured
-// window.
+// window unless one is already waiting or running.
 func (a *App) enqueueTopicDiscovery(ctx context.Context, dedupeKey string) error {
+	if unfinished, err := a.hasUnfinishedJob(ctx, jobs.KindTopicDiscover); err != nil || unfinished {
+		return err
+	}
 	lookbackDays := a.Cfg.ClusterWindowDays
 	if lookbackDays <= 0 {
 		lookbackDays = defaultTopicLookbackDays
@@ -1155,8 +1196,12 @@ func (a *App) maybeGenerateInitialEdition(ctx context.Context) {
 }
 
 // enqueueEditionGeneration queues one generation job deduped by a six-hour
-// bucket so scheduled checks cannot stack up.
+// bucket so scheduled checks cannot stack up. It does nothing while an earlier
+// job is still waiting or running.
 func (a *App) enqueueEditionGeneration(ctx context.Context, now time.Time) error {
+	if unfinished, err := a.hasUnfinishedJob(ctx, jobs.KindEditionGenerate); err != nil || unfinished {
+		return err
+	}
 	bucket := now.UTC().Unix() / int64(editionDedupeWindow/time.Second)
 	return a.Queue.Enqueue(ctx, jobs.KindEditionGenerate,
 		fmt.Sprintf("edition_generate:%d", bucket), struct{}{})
@@ -1215,12 +1260,14 @@ func (a *App) runEmbedBackfill(ctx context.Context) {
 	}
 }
 
-// liveJobCount counts every pending or running pipeline job, including the
-// live embed/cluster chain the backfill must not compete with.
+// liveJobCount counts running and runnable pipeline jobs, including the live
+// embed/cluster chain the backfill must not compete with. Jobs waiting for a
+// later retry are left out, because one can wait for days during an outage.
 func (a *App) liveJobCount(ctx context.Context) (int64, error) {
 	var count int64
 	if err := a.DB.QueryRow(ctx, `
-		SELECT count(*) FROM jobs WHERE status IN ('pending', 'running')`).Scan(&count); err != nil {
+		SELECT count(*) FROM jobs
+		WHERE status = 'running' OR (status = 'pending' AND run_after <= ?)`, db.Now()).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count live jobs: %w", err)
 	}
 	return count, nil

@@ -287,7 +287,8 @@ var derivedSQLiteTables = map[string]bool{
 // sqliteOnlyColumns are columns the SQLite schema adds for local behavior and
 // that Postgres has no source column for, so copySpecs must not copy them.
 var sqliteOnlyColumns = map[string]map[string]bool{
-	"feeds": {"unsubscribed_at": true}, // soft-unsubscribe state
+	"feeds": {"unsubscribed_at": true},    // soft-unsubscribe state
+	"jobs":  {"transient_attempts": true}, // provider-outage retry count
 }
 
 // sqliteUserTables lists the real user tables in the canonical SQLite schema,
