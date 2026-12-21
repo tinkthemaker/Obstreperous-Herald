@@ -68,6 +68,8 @@ type Queue struct {
 
 	mu       sync.RWMutex
 	handlers map[string]func(ctx context.Context, payload []byte) error
+	// held is a JSON array of kinds whose delayed jobs are not claimed.
+	held string
 }
 
 // NewQueue returns a queue backed by d.
@@ -76,6 +78,7 @@ func NewQueue(d *db.DB) *Queue {
 		db:       d,
 		now:      func() time.Time { return time.Now().UTC() },
 		handlers: make(map[string]func(ctx context.Context, payload []byte) error),
+		held:     "[]",
 	}
 }
 
@@ -137,6 +140,18 @@ type claimedJob struct {
 	payload []byte
 }
 
+// HoldDelayed leaves jobs of kinds that have been through a transient failure
+// waiting instead of running them. A process that cannot do the work uses it to
+// keep them for one that can. Call it before the queue is shared.
+func (q *Queue) HoldDelayed(kinds ...string) error {
+	encoded, err := json.Marshal(append([]string{}, kinds...))
+	if err != nil {
+		return fmt.Errorf("marshal held job kinds: %w", err)
+	}
+	q.held = string(encoded)
+	return nil
+}
+
 // claim marks the oldest runnable pending job running and returns it. The
 // single UPDATE ... RETURNING statement is the whole claim: it executes on the
 // write pool, whose single connection serializes claims, so two workers can
@@ -152,10 +167,11 @@ func (q *Queue) claim(ctx context.Context) (claimedJob, bool, error) {
 		WHERE id = (
 			SELECT id FROM jobs
 			WHERE status = 'pending' AND run_after <= ?
+			  AND (transient_attempts = 0 OR kind NOT IN (SELECT value FROM json_each(?)))
 			ORDER BY id
 			LIMIT 1
 		)
-		RETURNING id, kind, payload`, db.FormatTime(q.now())).Scan(&job.id, &job.kind, &payload)
+		RETURNING id, kind, payload`, db.FormatTime(q.now()), q.held).Scan(&job.id, &job.kind, &payload)
 	if errors.Is(err, db.ErrNoRows) {
 		return claimedJob{}, false, nil
 	}
@@ -241,10 +257,10 @@ func (q *Queue) recordFailure(ctx context.Context, id int64, cause error) error 
 	defer func() { _ = tx.Rollback() }()
 
 	var attempts, transientAttempts int64
-	var runAfter, createdAt time.Time
+	var createdAt time.Time
 	if err := tx.QueryRow(ctx, `
-		SELECT attempts, transient_attempts, run_after, created_at FROM jobs WHERE id = ?`, id).
-		Scan(&attempts, &transientAttempts, db.ScanTime(&runAfter), db.ScanTime(&createdAt)); err != nil {
+		SELECT attempts, transient_attempts, created_at FROM jobs WHERE id = ?`, id).
+		Scan(&attempts, &transientAttempts, db.ScanTime(&createdAt)); err != nil {
 		if errors.Is(err, db.ErrNoRows) {
 			// The handler deleted its own job; there is nothing left to record.
 			// Postgres' queue treated the missing row as a no-op too.
@@ -270,7 +286,9 @@ func (q *Queue) recordFailure(ctx context.Context, id int64, cause error) error 
 	nextRunAfter := db.FormatTime(now.Add(delay))
 	if exhausted {
 		nextStatus = "failed"
-		nextRunAfter = db.FormatTime(runAfter)
+		// Retention keeps a finished job for a while after run_after, so this
+		// leaves time to revive it.
+		nextRunAfter = db.FormatTime(now)
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -395,37 +413,42 @@ func (q *Queue) RecoverStaleRunning(ctx context.Context) (int64, error) {
 }
 
 // RetryFailed gives dead-lettered jobs a fresh start and returns how many it
-// revived by kind. An empty kind selects every kind, and dryRun only counts.
-// Failed jobs with the same kind and payload describe the same work, so only
-// the newest is revived and the older duplicates are deleted.
-func (q *Queue) RetryFailed(ctx context.Context, kind string, dryRun bool) (map[string]int64, error) {
+// revived by kind. An empty kind selects every kind, kinds in except are left
+// alone, and dryRun only counts. Jobs with the same kind and payload describe
+// the same work, so only the newest failed one is revived, and none is if such
+// a job is already waiting or running. The superseded failed jobs are deleted.
+func (q *Queue) RetryFailed(ctx context.Context, kind string, dryRun bool, except ...string) (map[string]int64, error) {
+	excluded, err := json.Marshal(append([]string{}, except...))
+	if err != nil {
+		return nil, fmt.Errorf("marshal excluded job kinds: %w", err)
+	}
+	args := []any{kind, kind, string(excluded)}
+
 	tx, err := q.db.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin retry failed jobs: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	counts, err := countFailed(ctx, tx, kind)
+	counts, err := countRetryable(ctx, tx, args)
 	if err != nil {
 		return nil, err
 	}
-	if dryRun || len(counts) == 0 {
+	if dryRun {
 		return counts, nil
 	}
 
 	if _, err := tx.Exec(ctx, `
 		DELETE FROM jobs
-		WHERE status = 'failed' AND (? = '' OR kind = ?)
-		  AND id NOT IN (SELECT max(id) FROM jobs WHERE status = 'failed' GROUP BY kind, payload)`,
-		kind, kind); err != nil {
-		return nil, fmt.Errorf("delete duplicate failed jobs: %w", err)
+		WHERE `+selectedFailedJobs+` AND NOT `+newestUnqueuedFailure, args...); err != nil {
+		return nil, fmt.Errorf("delete superseded failed jobs: %w", err)
 	}
 	now := db.FormatTime(q.now())
 	if _, err := tx.Exec(ctx, `
 		UPDATE jobs
 		SET status = 'pending', attempts = 0, transient_attempts = 0, last_error = NULL,
 			run_after = ?, created_at = ?
-		WHERE status = 'failed' AND (? = '' OR kind = ?)`, now, now, kind, kind); err != nil {
+		WHERE `+selectedFailedJobs, append([]any{now, now}, args...)...); err != nil {
 		return nil, fmt.Errorf("revive failed jobs: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -434,12 +457,25 @@ func (q *Queue) RetryFailed(ctx context.Context, kind string, dryRun bool) (map[
 	return counts, nil
 }
 
-// countFailed counts distinct pieces of failed work by job kind.
-func countFailed(ctx context.Context, tx db.DBTX, kind string) (map[string]int64, error) {
+const (
+	// selectedFailedJobs matches the failed jobs RetryFailed was asked about.
+	// Its parameters are the kind twice and a JSON array of excluded kinds.
+	selectedFailedJobs = `(status = 'failed' AND (? = '' OR kind = ?)
+		AND kind NOT IN (SELECT value FROM json_each(?)))`
+	// newestUnqueuedFailure matches the newest failed job for its work when no
+	// waiting or running job already covers it.
+	newestUnqueuedFailure = `(id IN (SELECT max(id) FROM jobs WHERE status = 'failed' GROUP BY kind, payload)
+		AND NOT EXISTS (SELECT 1 FROM jobs active
+			WHERE active.status IN ('pending', 'running')
+			  AND active.kind = jobs.kind AND active.payload = jobs.payload))`
+)
+
+// countRetryable counts the failed jobs RetryFailed would revive by kind.
+func countRetryable(ctx context.Context, tx db.DBTX, args []any) (map[string]int64, error) {
 	rows, err := tx.Query(ctx, `
-		SELECT kind, count(DISTINCT payload) FROM jobs
-		WHERE status = 'failed' AND (? = '' OR kind = ?)
-		GROUP BY kind`, kind, kind)
+		SELECT kind, count(*) FROM jobs
+		WHERE `+selectedFailedJobs+` AND `+newestUnqueuedFailure+`
+		GROUP BY kind`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("count failed jobs: %w", err)
 	}

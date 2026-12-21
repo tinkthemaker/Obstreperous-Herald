@@ -124,7 +124,10 @@ func (c *Client) do(ctx context.Context, path string, payload any) ([]byte, erro
 			delay = d
 		}
 		if err := sleepContext(ctx, delay); err != nil {
-			return nil, err
+			if errors.Is(err, context.Canceled) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("%w (%w while waiting to retry)", lastErr, err)
 		}
 	}
 	return nil, lastErr
@@ -148,7 +151,7 @@ func (c *Client) send(ctx context.Context, url string, body []byte) (int, http.H
 	select {
 	case c.sem <- struct{}{}:
 	case <-ctx.Done():
-		return 0, nil, nil, ctx.Err()
+		return 0, nil, nil, transportError(ctx, c.errorf("wait to POST %s: %w", url, ctx.Err()))
 	}
 	defer func() { <-c.sem }()
 

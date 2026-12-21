@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -112,4 +113,38 @@ func TestTimeoutIsTransientButCancellationIsNot(t *testing.T) {
 	if err := decideOnce(canceled, client); err == nil || model.IsTransient(err) {
 		t.Errorf("caller cancellation: error %v, want a non-transient error", err)
 	}
+}
+
+// A caller deadline that expires while the client waits, either to retry a
+// failing provider or for a free request slot, is still a provider problem.
+func TestDeadlineWhileWaitingIsTransient(t *testing.T) {
+	t.Run("retry backoff", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+		client := NewClient(srv.URL, "k", nil)
+
+		deadline, cancelDeadline := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancelDeadline()
+		if err := decideOnce(deadline, client); !model.IsTransient(err) || !strings.Contains(err.Error(), "503") {
+			t.Errorf("deadline during backoff: error %v, want transient and naming the 503", err)
+		}
+		canceled, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(300*time.Millisecond, cancel)
+		if err := decideOnce(canceled, client); err == nil || model.IsTransient(err) {
+			t.Errorf("cancellation during backoff: error %v, want a non-transient error", err)
+		}
+	})
+	t.Run("request slot", func(t *testing.T) {
+		client := NewClient("http://127.0.0.1:0", "k", nil)
+		client.SetMaxConcurrent(1)
+		client.sem <- struct{}{}
+		deadline, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		if err := decideOnce(deadline, client); !model.IsTransient(err) {
+			t.Errorf("deadline waiting for a slot: error %v is not transient", err)
+		}
+	})
 }

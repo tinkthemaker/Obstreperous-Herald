@@ -435,7 +435,7 @@ func (s *RetentionService) pruneAncillary(ctx context.Context, now time.Time, re
 
 	jobsResult, err := s.db.Exec(ctx, `
 		DELETE FROM jobs
-		WHERE status IN ('done', 'failed') AND created_at < ?`,
+		WHERE status IN ('done', 'failed') AND max(created_at, run_after) < ?`,
 		db.FormatTime(now.Add(-completedJobMaxAge)))
 	if err != nil {
 		return fmt.Errorf("delete old completed jobs: %w", err)
@@ -632,7 +632,7 @@ func (s *RetentionService) pruneDryRun(ctx context.Context, opts PruneOptions, n
 
 	if n, err := countQuery(ctx, s.db, `
 		SELECT count(*) FROM jobs
-		WHERE status IN ('done', 'failed') AND created_at < ?`,
+		WHERE status IN ('done', 'failed') AND max(created_at, run_after) < ?`,
 		db.FormatTime(now.Add(-completedJobMaxAge))); err != nil {
 		return res, fmt.Errorf("dry run: count old completed jobs: %w", err)
 	} else {

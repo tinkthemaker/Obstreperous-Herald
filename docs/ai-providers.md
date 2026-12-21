@@ -68,7 +68,8 @@ A new embedding model changes similarity scores. `EDITION_STORY_SIM_THRESHOLD` o
 - 401 and 403 are reported as access denied, and 402 as a plan or payment problem. None of them is retried within a request.
 - Ollama roles send at most two requests at a time each. LunaRoute roles send up to eight.
 - Edition's job queue keeps retrying after provider failures: lost connections, timeouts, HTTP 401, 402, 403, 408, 429, and 5xx, and exhausted quotas. Retries start 30 seconds apart, slow to hourly, and stop 7 days after the job was created. Restarting Edition, for example after replacing a key, retries them right away.
-- Other failures, such as invalid model output or an unknown model, are abandoned after 5 attempts. Run `edition retry-jobs` to try them again.
+- Other failures, such as invalid model output or an unknown model, are abandoned after 5 attempts. Run `edition retry-jobs` to try them again. If you use automatic retention, do so within 7 days of the failure, before cleanup removes them.
+- If you turn AI off during an outage, delayed AI jobs wait until it is configured again.
 - Generation keeps its existing validation: empty or invalid JSON is an error, never stored.
 - Ollama's cloud does not enforce JSON output, so Edition asks for JSON in the prompt and validates the reply. In testing, `glm-5.3-flash` occasionally answered a topic brief in plain Markdown (2 of 24 calls). Edition retries that brief once, then skips the topic for that edition; the next edition tries again.
 

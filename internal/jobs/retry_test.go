@@ -302,3 +302,32 @@ func TestRunResumesJobsDelayedByAnOutage(t *testing.T) {
 		t.Fatalf("job backing off from its own failure = %q, want still pending", r.status)
 	}
 }
+
+// An active job already covers the same work, so reviving a failed twin would
+// do it, and bill for it, twice.
+func TestRetryFailedSkipsWorkAlreadyQueued(t *testing.T) {
+	h := newRetryHarness(t)
+	for _, job := range [][3]string{
+		{"old", "{}", "failed"}, {"waiting", "{}", "pending"},
+		{"old-1", `{"article_id":1}`, "failed"}, {"active-1", `{"article_id":1}`, "running"},
+		{"old-2", `{"article_id":2}`, "failed"}, {"done-2", `{"article_id":2}`, "done"},
+	} {
+		if _, err := h.db.Exec(h.ctx, `INSERT INTO jobs (kind, dedupe_key, payload, status) VALUES (?, ?, ?, ?)`,
+			KindEditionGenerate, job[0], job[1], job[2]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dryRun := range []bool{true, false} {
+		got, err := h.q.RetryFailed(h.ctx, "", dryRun)
+		if err != nil || len(got) != 1 || got[KindEditionGenerate] != 1 {
+			t.Fatalf("RetryFailed(dryRun=%v) = %v, %v; want only the job with no active twin", dryRun, got, err)
+		}
+	}
+	if r := h.job("old-2"); r.status != "pending" {
+		t.Fatalf("job whose twin is done = %q, want pending", r.status)
+	}
+	var left int
+	if err := h.db.QueryRow(h.ctx, `SELECT count(*) FROM jobs WHERE status = 'failed'`).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("superseded failed jobs left = %d, %v; want none to revive later", left, err)
+	}
+}

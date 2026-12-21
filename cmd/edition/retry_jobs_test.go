@@ -14,6 +14,7 @@ func TestRetryJobsCommand(t *testing.T) {
 	ctx := context.Background()
 	d := db.NewTestDB(t)
 	t.Setenv("EDITION_DB_PATH", d.Path())
+	t.Setenv("LUNAROUTE_API_KEY", "test")
 	for _, kind := range []string{jobs.KindStoryCluster, jobs.KindTopicAssign} {
 		if _, err := d.Exec(ctx, `INSERT INTO jobs (kind, payload, status, attempts) VALUES (?, '{"article_id":1}', 'failed', 5)`, kind); err != nil {
 			t.Fatal(err)
@@ -49,4 +50,28 @@ func TestRetryJobsCommand(t *testing.T) {
 		t.Fatalf("empty output = %q", out)
 	}
 	run(2, "extra")
+}
+
+// A feed-only server finishes AI jobs without doing them, so retrying them
+// there would lose the work for good.
+func TestRetryJobsLeavesAIJobsWithoutAI(t *testing.T) {
+	ctx := context.Background()
+	d := db.NewTestDB(t)
+	t.Setenv("EDITION_DB_PATH", d.Path())
+	t.Setenv("LUNAROUTE_API_KEY", "")
+	for _, kind := range []string{jobs.KindStoryCluster, jobs.KindHydrate} {
+		if _, err := d.Exec(ctx, `INSERT INTO jobs (kind, payload, status) VALUES (?, '{"article_id":1}', 'failed')`, kind); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	if code := runCLI([]string{"retry-jobs"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("retry-jobs = %d; stderr = %s", code, stderr.String())
+	}
+	if out := stdout.String(); !strings.Contains(out, "hydrate: 1") || strings.Contains(out, "story_cluster") || !strings.Contains(out, "AI is not configured") {
+		t.Fatalf("output = %q", out)
+	}
+	if got := queryID(t, ctx, d, `SELECT count(*) FROM jobs WHERE status = 'failed' AND kind = 'story_cluster'`); got != 1 {
+		t.Fatalf("failed story_cluster jobs = %d, want it left for later", got)
+	}
 }

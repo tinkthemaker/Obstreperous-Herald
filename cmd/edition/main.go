@@ -578,7 +578,15 @@ func runRetryJobs(args []string, stdout, stderr io.Writer) int {
 	}
 	defer d.Close()
 
-	counts, err := jobs.NewQueue(d).RetryFailed(ctx, *kind, *dryRun)
+	// A feed-only server finishes AI jobs without doing them, so retrying them
+	// now would lose the work.
+	var except []string
+	if !cfg.AIReady() {
+		except = app.AIJobKinds
+		fmt.Fprintf(stdout, "AI is not configured (missing: %s), so failed AI jobs are left for later.\n",
+			strings.Join(cfg.MissingAIRoles(), ", "))
+	}
+	counts, err := jobs.NewQueue(d).RetryFailed(ctx, *kind, *dryRun, except...)
 	if err != nil {
 		fmt.Fprintf(stderr, "edition retry-jobs: %v\n", err)
 		return 1

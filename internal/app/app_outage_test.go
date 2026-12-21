@@ -12,6 +12,7 @@ import (
 	"github.com/obra/edition/internal/config"
 	"github.com/obra/edition/internal/db"
 	"github.com/obra/edition/internal/jobs"
+	"github.com/obra/edition/internal/service"
 )
 
 // fakeAIProvider answers embeddings and yes/no decisions, or rejects every
@@ -231,5 +232,67 @@ func TestSocialSchedulerDoesNotReviveFailedJobs(t *testing.T) {
 	}
 	if n := countRows(t, d, `SELECT count(*) FROM jobs WHERE status = 'pending'`); n != 2 {
 		t.Fatalf("social jobs queued in the next bucket = %d, want 2", n)
+	}
+}
+
+// A job that fails for good after a week-long outage must outlive the next
+// cleanup, or there is nothing left for retry-jobs to recover.
+func TestRetentionKeepsNewlyFailedJobs(t *testing.T) {
+	ctx := context.Background()
+	application, d, down := newOutageTestApp(t)
+	_, articleID := seedRetentionAppArticle(t, d, false)
+	if err := application.Queue.Enqueue(ctx, jobs.KindEmbed, "", articlePayload{ArticleID: articleID}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(ctx, `UPDATE jobs SET created_at = ?, run_after = ?, transient_attempts = 50`,
+		db.FormatTime(time.Now().Add(-8*24*time.Hour)), db.FormatTime(time.Now().Add(-8*24*time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	down.Store(true)
+	drainAppQueue(t, ctx, application)
+	if n := countRows(t, d, `SELECT count(*) FROM jobs WHERE status = 'failed'`); n != 1 {
+		t.Fatalf("failed jobs = %d, want the exhausted embed job", n)
+	}
+	prune := func(now time.Time, dryRun bool) int {
+		t.Helper()
+		res, err := application.Retention.Prune(ctx, service.PruneOptions{Now: now, DryRun: dryRun})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.JobsDeleted
+	}
+	for _, dryRun := range []bool{true, false} {
+		if n := prune(time.Now(), dryRun); n != 0 {
+			t.Fatalf("cleanup (dryRun=%v) deleted %d just-failed jobs", dryRun, n)
+		}
+	}
+	if n := prune(time.Now().Add(8*24*time.Hour), false); n != 1 {
+		t.Fatalf("cleanup a week after the failure deleted %d jobs, want 1", n)
+	}
+}
+
+// Without AI configured, AI jobs finish as no-ops. Work already caught in an
+// outage must wait for AI to return instead of being thrown away like that.
+func TestFeedOnlyModeKeepsOutageWork(t *testing.T) {
+	ctx := context.Background()
+	d := db.NewTestDB(t)
+	application := newRetentionTestApp(t, d, config.Config{})
+	if application.aiReady {
+		t.Fatal("test app has AI configured, want feed-only")
+	}
+	for _, kind := range AIJobKinds {
+		for transientAttempts := range 2 {
+			if _, err := d.Exec(ctx, `INSERT INTO jobs (kind, payload, transient_attempts) VALUES (?, '{}', ?)`,
+				kind, transientAttempts); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	drainAppQueue(t, ctx, application)
+	if n := countRows(t, d, `SELECT count(*) FROM jobs WHERE transient_attempts = 0 AND status = 'done'`); n != len(AIJobKinds) {
+		t.Errorf("fresh AI jobs finished = %d, want %d", n, len(AIJobKinds))
+	}
+	if n := countRows(t, d, `SELECT count(*) FROM jobs WHERE transient_attempts = 1 AND status = 'pending'`); n != len(AIJobKinds) {
+		t.Errorf("outage jobs kept waiting = %d, want %d", n, len(AIJobKinds))
 	}
 }

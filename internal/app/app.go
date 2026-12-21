@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -399,6 +400,11 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 		aiReady:          aiReady,
 	}
 	application.registerHandlers()
+	if !aiReady {
+		if err := queue.HoldDelayed(AIJobKinds...); err != nil {
+			return nil, err
+		}
+	}
 
 	if !auth.Enabled() {
 		slog.Info("authentication disabled: set EDITION_PASSWORD or EDITION_PASSWORD_HASH to require login")
@@ -721,10 +727,29 @@ func editionEmptyContent(err error) bool {
 	return errors.Is(err, clustering.ErrEditionEmpty)
 }
 
+// AIJobKinds lists the job kinds that need an AI provider. Without one, a fresh
+// job of these kinds finishes without doing anything, and one delayed by an
+// outage waits.
+var AIJobKinds = []string{
+	jobs.KindEmbed,
+	jobs.KindStoryCluster,
+	jobs.KindClusterOverview,
+	jobs.KindTopicAssign,
+	jobs.KindTopicDiscover,
+	jobs.KindTopicBackfill,
+	jobs.KindEditionGenerate,
+	service.JobKindSocialEmbedPost,
+	service.JobKindSocialClusterPost,
+}
+
 // registerAIHandler installs an AI-backed handler that no-ops when the app has
 // no AI provider configured. Jobs left over from an import or from a server
 // that previously had a key then finish cleanly instead of dead-lettering.
+// It panics if kind is missing from AIJobKinds.
 func (a *App) registerAIHandler(kind string, fn func(ctx context.Context, payload []byte) error) {
+	if !slices.Contains(AIJobKinds, kind) {
+		panic(fmt.Sprintf("AI job kind %q is missing from AIJobKinds", kind))
+	}
 	a.Queue.Register(kind, func(ctx context.Context, payload []byte) error {
 		if !a.aiReady {
 			return nil
