@@ -544,15 +544,19 @@ func TestRecoverStaleRunningResetsStrandedJobs(t *testing.T) {
 
 	var (
 		status   string
+		attempts int
 		runnable bool
 	)
 	if err := d.QueryRow(ctx, `
-		SELECT status, run_after <= ? FROM jobs WHERE dedupe_key = 'recover-stranded'`, db.Now(),
-	).Scan(&status, &runnable); err != nil {
+		SELECT status, attempts, run_after <= ? FROM jobs WHERE dedupe_key = 'recover-stranded'`, db.Now(),
+	).Scan(&status, &attempts, &runnable); err != nil {
 		t.Fatalf("read recovered job: %v", err)
 	}
 	if status != "pending" {
 		t.Errorf("recovered job status = %q, want pending", status)
+	}
+	if attempts != 1 {
+		t.Errorf("recovered job attempts = %d, want 1", attempts)
 	}
 	if !runnable {
 		t.Error("recovered job run_after is in the future, want it runnable now")
@@ -565,6 +569,173 @@ func TestRecoverStaleRunningResetsStrandedJobs(t *testing.T) {
 		if status != want {
 			t.Errorf("%s job status = %q, want %q", key, status, want)
 		}
+	}
+}
+
+// TestRecoverStaleRunningDeadLettersAtMaxAttempts proves repeated crashes that
+// recover() cannot catch (such as OOM or SIGKILL) still count toward the retry
+// limit and dead-letter a job at attempt 5.
+func TestRecoverStaleRunningDeadLettersAtMaxAttempts(t *testing.T) {
+	d := db.NewTestDB(t)
+	q := NewQueue(d)
+	ctx := testContext(t)
+
+	for _, key := range []string{"recover-retry", "recover-dead-empty", "recover-dead-existing"} {
+		mustEnqueue(t, q, ctx, KindHydrate, key, queueTestPayload{Label: key})
+	}
+	if _, err := d.Exec(ctx, `
+		UPDATE jobs SET status = 'running', attempts = 3, last_error = NULL
+		WHERE dedupe_key = 'recover-retry'`); err != nil {
+		t.Fatalf("seed retry job: %v", err)
+	}
+	if _, err := d.Exec(ctx, `
+		UPDATE jobs SET status = 'running', attempts = 4, last_error = ''
+		WHERE dedupe_key = 'recover-dead-empty'`); err != nil {
+		t.Fatalf("seed dead-letter empty error job: %v", err)
+	}
+	if _, err := d.Exec(ctx, `
+		UPDATE jobs SET status = 'running', attempts = 4, last_error = 'prior crash detail'
+		WHERE dedupe_key = 'recover-dead-existing'`); err != nil {
+		t.Fatalf("seed dead-letter existing error job: %v", err)
+	}
+
+	recovered, err := q.RecoverStaleRunning(ctx)
+	if err != nil {
+		t.Fatalf("RecoverStaleRunning: %v", err)
+	}
+	if recovered != 3 {
+		t.Fatalf("RecoverStaleRunning = %d, want 3", recovered)
+	}
+
+	cases := []struct {
+		key          string
+		wantStatus   string
+		wantAttempts int
+		wantError    string
+	}{
+		{key: "recover-retry", wantStatus: "pending", wantAttempts: 4, wantError: ""},
+		{key: "recover-dead-empty", wantStatus: "failed", wantAttempts: 5, wantError: "job interrupted while running"},
+		{key: "recover-dead-existing", wantStatus: "failed", wantAttempts: 5, wantError: "prior crash detail"},
+	}
+	for _, tc := range cases {
+		var (
+			status    string
+			attempts  int
+			lastError string
+		)
+		if err := d.QueryRow(ctx, `
+			SELECT status, attempts, COALESCE(last_error, '') FROM jobs WHERE dedupe_key = ?`, tc.key,
+		).Scan(&status, &attempts, &lastError); err != nil {
+			t.Fatalf("read %s: %v", tc.key, err)
+		}
+		if status != tc.wantStatus || attempts != tc.wantAttempts || lastError != tc.wantError {
+			t.Errorf("%s = (status=%q, attempts=%d, last_error=%q), want (%q, %d, %q)",
+				tc.key, status, attempts, lastError, tc.wantStatus, tc.wantAttempts, tc.wantError)
+		}
+	}
+}
+
+// TestRunRecoversFromHandlerPanic proves a panicking handler records a
+// permanent failure (not transient), dead-letters after 5 attempts, and leaves
+// the worker running to process subsequent jobs.
+func TestRunRecoversFromHandlerPanic(t *testing.T) {
+	d := db.NewTestDB(t)
+	q := NewQueue(d)
+	ctx := testContext(t)
+
+	var panicCalls atomic.Int32
+	healthyDone := make(chan struct{}, 1)
+	q.Register("panic_kind", func(ctx context.Context, payload []byte) error {
+		panicCalls.Add(1)
+		panic("kaboom handler")
+	})
+	q.Register(KindHydrate, func(ctx context.Context, payload []byte) error {
+		healthyDone <- struct{}{}
+		return nil
+	})
+
+	mustEnqueue(t, q, ctx, "panic_kind", "panic-job", queueTestPayload{Label: "boom"})
+	mustEnqueue(t, q, ctx, KindHydrate, "healthy-job", queueTestPayload{Label: "ok"})
+
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- q.Run(runCtx, 1)
+	}()
+
+	select {
+	case <-healthyDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("worker did not continue to run healthy job after handler panic")
+	}
+	stop()
+
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Fatalf("Run returned error after handler panic: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after context cancellation")
+	}
+
+	var (
+		id                int64
+		attempts          int
+		transientAttempts int
+		status            string
+		lastError         string
+	)
+	if err := d.QueryRow(ctx, `
+		SELECT id, attempts, transient_attempts, status, COALESCE(last_error, '')
+		FROM jobs WHERE dedupe_key = 'panic-job'`,
+	).Scan(&id, &attempts, &transientAttempts, &status, &lastError); err != nil {
+		t.Fatalf("read panicked job: %v", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts after panic = %d, want 1", attempts)
+	}
+	if transientAttempts != 0 {
+		t.Fatalf("transient_attempts after panic = %d, want 0 (panic must be permanent)", transientAttempts)
+	}
+	if status != "pending" {
+		t.Fatalf("status after first panic = %q, want pending", status)
+	}
+	if !strings.Contains(lastError, "job handler panicked") || !strings.Contains(lastError, "kaboom handler") {
+		t.Fatalf("last_error = %q, want panic message", lastError)
+	}
+
+	for attempt := 2; attempt <= maxAttempts; attempt++ {
+		if _, err := d.Exec(ctx, `UPDATE jobs SET run_after = ? WHERE id = ?`, db.Now(), id); err != nil {
+			t.Fatalf("force run_after for attempt %d: %v", attempt, err)
+		}
+		ran, err := q.RunOnce(ctx)
+		if err != nil {
+			t.Fatalf("attempt %d RunOnce: %v", attempt, err)
+		}
+		if !ran {
+			t.Fatalf("attempt %d RunOnce = false, want true", attempt)
+		}
+	}
+
+	if err := d.QueryRow(ctx, `
+		SELECT attempts, transient_attempts, status, COALESCE(last_error, '')
+		FROM jobs WHERE id = ?`, id,
+	).Scan(&attempts, &transientAttempts, &status, &lastError); err != nil {
+		t.Fatalf("read dead-lettered panic job: %v", err)
+	}
+	if attempts != maxAttempts {
+		t.Fatalf("attempts after 5 panics = %d, want %d", attempts, maxAttempts)
+	}
+	if transientAttempts != 0 {
+		t.Fatalf("transient_attempts after 5 panics = %d, want 0", transientAttempts)
+	}
+	if status != "failed" {
+		t.Fatalf("status after 5 panics = %q, want failed", status)
+	}
+	if got := panicCalls.Load(); got != maxAttempts {
+		t.Fatalf("panic handler calls = %d, want %d", got, maxAttempts)
 	}
 }
 

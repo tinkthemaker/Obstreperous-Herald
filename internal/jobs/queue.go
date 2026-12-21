@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -220,11 +221,19 @@ func (q *Queue) RunOnce(ctx context.Context) (bool, error) {
 }
 
 // invoke calls the registered handler for job outside the claim transaction.
-func (q *Queue) invoke(ctx context.Context, job claimedJob) error {
+// Panics are recovered and returned as permanent errors so the worker keeps
+// running and the job eventually dead-letters instead of looping forever.
+func (q *Queue) invoke(ctx context.Context, job claimedJob) (err error) {
 	fn, ok := q.handle(job.kind)
 	if !ok {
 		return fmt.Errorf("no handler registered for job kind %q", job.kind)
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("job handler panicked", "job_id", job.id, "kind", job.kind, "panic", r, "stack", string(debug.Stack()))
+			err = fmt.Errorf("job handler panicked: %v", r)
+		}
+	}()
 	return fn(ctx, job.payload)
 }
 
@@ -396,12 +405,20 @@ func (q *Queue) PendingCount(ctx context.Context) (int64, error) {
 }
 
 // RecoverStaleRunning resets jobs stranded in 'running' by a crash or kill, so
-// a fresh queue process runs them again. It returns how many rows were reset.
+// a fresh queue process runs them again. Each recovery counts as an attempt and
+// dead-letters jobs that reach maxAttempts. It returns how many rows were
+// updated.
 func (q *Queue) RecoverStaleRunning(ctx context.Context) (int64, error) {
 	res, err := q.db.Exec(ctx, `
 		UPDATE jobs
-		SET status = 'pending', run_after = ?
-		WHERE status = 'running'`, db.FormatTime(q.now()))
+		SET attempts = attempts + 1,
+		    status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END,
+		    run_after = ?,
+		    last_error = CASE
+		        WHEN attempts + 1 >= ? THEN COALESCE(NULLIF(last_error, ''), 'job interrupted while running')
+		        ELSE last_error
+		    END
+		WHERE status = 'running'`, maxAttempts, db.FormatTime(q.now()), maxAttempts)
 	if err != nil {
 		return 0, fmt.Errorf("recover stale running jobs: %w", err)
 	}
