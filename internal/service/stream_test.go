@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -1915,4 +1916,346 @@ func TestStreamPerPlatformSocialLinkFeeds(t *testing.T) {
 		t.Errorf("LinkedIn Links UnreadCount = %d, want 1", liFeed.UnreadCount)
 	}
 	_ = liUnread
+}
+
+func openBenchDB(b *testing.B) *db.DB {
+	b.Helper()
+	path := filepath.Join(b.TempDir(), "bench.db")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	d, err := db.Open(ctx, path)
+	if err != nil {
+		b.Fatalf("open bench database: %v", err)
+	}
+	if err := db.Migrate(ctx, d); err != nil {
+		_ = d.Close()
+		b.Fatalf("migrate bench database: %v", err)
+	}
+	b.Cleanup(func() {
+		_ = d.Close()
+	})
+	return d
+}
+
+func TestStreamChronoPagingOver2000Clusters(t *testing.T) {
+	d := db.NewTestDB(t)
+	ctx := context.Background()
+	svc := service.NewStreamService(d)
+
+	const totalClusters = 2150
+	base := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	feedID := seedFeed(t, d, "Archive Feed")
+
+	tx, err := d.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	artStmt, err := tx.Prepare(ctx, `
+		INSERT INTO articles (feed_id, guid, url, title, content_text, published_at, is_read)
+		VALUES (?, ?, ?, ?, ?, ?, 0)
+		RETURNING id`)
+	if err != nil {
+		t.Fatalf("prepare article stmt: %v", err)
+	}
+	defer artStmt.Close()
+
+	clusterStmt, err := tx.Prepare(ctx, `
+		INSERT INTO story_clusters (headline, overview_html, first_published_at, last_published_at)
+		VALUES (?, ?, ?, ?)
+		RETURNING id`)
+	if err != nil {
+		t.Fatalf("prepare cluster stmt: %v", err)
+	}
+	defer clusterStmt.Close()
+
+	linkStmt, err := tx.Prepare(ctx, `
+		INSERT INTO story_cluster_articles (cluster_id, article_id)
+		VALUES (?, ?)`)
+	if err != nil {
+		t.Fatalf("prepare cluster link stmt: %v", err)
+	}
+	defer linkStmt.Close()
+
+	wantIDs := make(map[int64]struct{}, totalClusters)
+	for i := range totalClusters {
+		ts := base.Add(-time.Duration(i) * time.Minute)
+		// Force tied timestamps across the 2000-row candidate boundary to verify
+		// SQL tie-breaking matches chronoLess (sc.id ASC).
+		if i >= 1995 && i <= 2005 {
+			ts = base.Add(-2000 * time.Minute)
+		}
+		tsStr := db.FormatTime(ts)
+		var artID int64
+		if err := artStmt.QueryRowContext(ctx,
+			feedID,
+			fmt.Sprintf("chrono-art-%d", i),
+			fmt.Sprintf("https://example.com/chrono/%d", i),
+			fmt.Sprintf("Chrono article %d", i),
+			"Short summary text.",
+			tsStr,
+		).Scan(&artID); err != nil {
+			t.Fatalf("insert article %d: %v", i, err)
+		}
+		var clusterID int64
+		if err := clusterStmt.QueryRowContext(ctx,
+			fmt.Sprintf("Chrono cluster %d", i),
+			"<p>overview</p>",
+			tsStr,
+			tsStr,
+		).Scan(&clusterID); err != nil {
+			t.Fatalf("insert cluster %d: %v", i, err)
+		}
+		if _, err := linkStmt.ExecContext(ctx, clusterID, artID); err != nil {
+			t.Fatalf("link cluster %d: %v", i, err)
+		}
+		wantIDs[clusterID] = struct{}{}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit tx: %v", err)
+	}
+
+	seen := make(map[int64]struct{}, totalClusters)
+	ordered := make([]model.StreamItem, 0, totalClusters)
+	cursor := ""
+	pages := 0
+	for {
+		page, err := svc.GetStream(ctx, model.StreamQuery{
+			Scope:  "all",
+			Sort:   "chrono",
+			Filter: "all",
+			Limit:  200,
+			Cursor: cursor,
+		})
+		if err != nil {
+			t.Fatalf("GetStream page %d (cursor=%q): %v", pages, cursor, err)
+		}
+		pages++
+		for _, item := range page.Items {
+			if item.Kind != "cluster" {
+				t.Fatalf("unexpected item kind %q for id %d", item.Kind, item.ID)
+			}
+			if _, dup := seen[item.ID]; dup {
+				t.Fatalf("duplicate cluster id %d on page %d", item.ID, pages)
+			}
+			seen[item.ID] = struct{}{}
+			ordered = append(ordered, item)
+		}
+		if !page.HasMore {
+			break
+		}
+		if page.NextCursor == "" {
+			t.Fatalf("page %d reported HasMore with empty NextCursor", pages)
+		}
+		cursor = page.NextCursor
+		if pages > 20 {
+			t.Fatalf("exceeded expected page count paging %d clusters", totalClusters)
+		}
+	}
+
+	if len(ordered) != totalClusters {
+		t.Fatalf("got %d total items across %d pages, want %d", len(ordered), pages, totalClusters)
+	}
+	for id := range wantIDs {
+		if _, ok := seen[id]; !ok {
+			t.Fatalf("missing cluster id %d from paged results", id)
+		}
+	}
+	for i := 1; i < len(ordered); i++ {
+		prev, curr := ordered[i-1], ordered[i]
+		if prev.PublishedAt.Before(curr.PublishedAt) {
+			t.Fatalf("out of order at index %d: %v before %v", i, prev.PublishedAt, curr.PublishedAt)
+		}
+		if prev.PublishedAt.Equal(curr.PublishedAt) && prev.ID >= curr.ID {
+			t.Fatalf("bad tie-break at index %d: id %d before id %d at %v", i, prev.ID, curr.ID, curr.PublishedAt)
+		}
+	}
+}
+
+func TestStreamRankedUnchangedBelowCandidateLimit(t *testing.T) {
+	d := db.NewTestDB(t)
+	ctx := context.Background()
+	svc := service.NewStreamService(d)
+
+	now := time.Now().UTC().Truncate(time.Second)
+	feedA := seedFeed(t, d, "Feed A")
+	feedB := seedFeed(t, d, "Feed B")
+	feedC := seedFeed(t, d, "Feed C")
+
+	// Seed 120 recent neutral clusters (well below streamCandidateMinimum = 2000).
+	const recentCount = 120
+	recentIDs := make([]int64, 0, recentCount)
+	for i := range recentCount {
+		ts := now.Add(-time.Duration(i) * time.Minute)
+		artID := seedArticle(t, d, feedA, articleSpec{
+			Title:       fmt.Sprintf("Recent article %d", i),
+			ContentText: "Routine news update.",
+			PublishedAt: ts,
+		})
+		cid := seedCluster(t, d, fmt.Sprintf("Recent cluster %d", i), ts, artID)
+		recentIDs = append(recentIDs, cid)
+	}
+
+	// Seed an older cluster (30 days ago) with high affinity (+1 feedback) and 3 distinct feeds.
+	oldTS := now.Add(-720 * time.Hour)
+	oldA := seedArticle(t, d, feedA, articleSpec{Title: "Old promoted A", ContentText: "Deep report A.", PublishedAt: oldTS})
+	oldB := seedArticle(t, d, feedB, articleSpec{Title: "Old promoted B", ContentText: "Deep report B.", PublishedAt: oldTS.Add(-time.Minute)})
+	oldC := seedArticle(t, d, feedC, articleSpec{Title: "Old promoted C", ContentText: "Deep report C.", PublishedAt: oldTS.Add(-2 * time.Minute)})
+	oldClusterID := seedCluster(t, d, "Old high-affinity story", oldTS, oldA, oldB, oldC)
+	addFeedback(t, d, "cluster", oldClusterID, 1)
+
+	for _, filter := range []string{"unread", "all"} {
+		page, err := svc.GetStream(ctx, model.StreamQuery{
+			Scope:  "all",
+			Sort:   "ranked",
+			Filter: filter,
+			Limit:  200,
+		})
+		if err != nil {
+			t.Fatalf("GetStream ranked filter=%s: %v", filter, err)
+		}
+		if len(page.Items) != recentCount+1 {
+			t.Fatalf("filter=%s: got %d items, want %d", filter, len(page.Items), recentCount+1)
+		}
+		if page.Items[0].Kind != "cluster" || page.Items[0].ID != oldClusterID {
+			t.Fatalf("filter=%s: top ranked item = (%s, %d), want older high-affinity cluster %d",
+				filter, page.Items[0].Kind, page.Items[0].ID, oldClusterID)
+		}
+		// Remaining recent neutral clusters must follow in descending recency order.
+		gotRecent := make([]int64, 0, recentCount)
+		for _, item := range page.Items[1:] {
+			gotRecent = append(gotRecent, item.ID)
+		}
+		if !slices.Equal(gotRecent, recentIDs) {
+			t.Fatalf("filter=%s: recent cluster order mismatch (got first 5=%v, want first 5=%v)",
+				filter, gotRecent[:min(5, len(gotRecent))], recentIDs[:min(5, len(recentIDs))])
+		}
+	}
+}
+
+func BenchmarkGetStreamAllLargeArchive(b *testing.B) {
+	d := openBenchDB(b)
+	ctx := context.Background()
+	svc := service.NewStreamService(d)
+
+	const (
+		numFeeds       = 5
+		numClusters    = 10000
+		membersPerClus = 2
+		numUnclustered = 20000 // total articles = 10000*2 + 20000 = 40000
+	)
+	base := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+	feedIDs := make([]int64, numFeeds)
+	for i := range numFeeds {
+		if err := d.WriteQueryRow(ctx,
+			`INSERT INTO feeds (url, title) VALUES (?, ?) RETURNING id`,
+			fmt.Sprintf("https://example.com/bench-feed-%d.xml", i),
+			fmt.Sprintf("Bench Feed %d", i),
+		).Scan(&feedIDs[i]); err != nil {
+			b.Fatalf("insert feed %d: %v", i, err)
+		}
+	}
+
+	tx, err := d.Begin(ctx)
+	if err != nil {
+		b.Fatalf("begin tx: %v", err)
+	}
+	artStmt, err := tx.Prepare(ctx, `
+		INSERT INTO articles (feed_id, guid, url, title, content_text, published_at, is_read)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		RETURNING id`)
+	if err != nil {
+		b.Fatalf("prepare article stmt: %v", err)
+	}
+	clusterStmt, err := tx.Prepare(ctx, `
+		INSERT INTO story_clusters (headline, overview_html, first_published_at, last_published_at)
+		VALUES (?, ?, ?, ?)
+		RETURNING id`)
+	if err != nil {
+		b.Fatalf("prepare cluster stmt: %v", err)
+	}
+	linkStmt, err := tx.Prepare(ctx, `
+		INSERT INTO story_cluster_articles (cluster_id, article_id)
+		VALUES (?, ?)`)
+	if err != nil {
+		b.Fatalf("prepare link stmt: %v", err)
+	}
+
+	artIdx := 0
+	for i := range numClusters {
+		ts := base.Add(-time.Duration(i) * time.Minute)
+		tsStr := db.FormatTime(ts)
+		var clusterID int64
+		if err := clusterStmt.QueryRowContext(ctx,
+			fmt.Sprintf("Story cluster %d", i),
+			"<p>Cluster overview.</p>",
+			tsStr,
+			tsStr,
+		).Scan(&clusterID); err != nil {
+			b.Fatalf("insert cluster %d: %v", i, err)
+		}
+		for j := range membersPerClus {
+			var artID int64
+			if err := artStmt.QueryRowContext(ctx,
+				feedIDs[(i+j)%numFeeds],
+				fmt.Sprintf("bench-c-%d-%d", i, j),
+				fmt.Sprintf("https://example.com/bench/c/%d/%d", i, j),
+				fmt.Sprintf("Clustered article %d %d", i, j),
+				"Benchmark article summary text.",
+				tsStr,
+				i%3 == 0,
+			).Scan(&artID); err != nil {
+				b.Fatalf("insert clustered article %d/%d: %v", i, j, err)
+			}
+			if _, err := linkStmt.ExecContext(ctx, clusterID, artID); err != nil {
+				b.Fatalf("link article %d/%d: %v", i, j, err)
+			}
+			artIdx++
+		}
+	}
+	for i := range numUnclustered {
+		ts := base.Add(-time.Duration(i) * time.Minute)
+		tsStr := db.FormatTime(ts)
+		var artID int64
+		if err := artStmt.QueryRowContext(ctx,
+			feedIDs[i%numFeeds],
+			fmt.Sprintf("bench-u-%d", i),
+			fmt.Sprintf("https://example.com/bench/u/%d", i),
+			fmt.Sprintf("Standalone article %d", i),
+			"Benchmark standalone summary text.",
+			tsStr,
+			i%2 == 0,
+		).Scan(&artID); err != nil {
+			b.Fatalf("insert unclustered article %d: %v", i, err)
+		}
+		artIdx++
+	}
+	_ = artStmt.Close()
+	_ = clusterStmt.Close()
+	_ = linkStmt.Close()
+	if err := tx.Commit(); err != nil {
+		b.Fatalf("commit tx: %v", err)
+	}
+	if artIdx != 40000 {
+		b.Fatalf("seeded %d articles, want 40000", artIdx)
+	}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		page, err := svc.GetStream(ctx, model.StreamQuery{
+			Scope:  "all",
+			Filter: "all",
+			Sort:   "ranked",
+			Limit:  50,
+		})
+		if err != nil {
+			b.Fatalf("GetStream: %v", err)
+		}
+		if len(page.Items) != 50 {
+			b.Fatalf("got %d items, want 50", len(page.Items))
+		}
+	}
 }

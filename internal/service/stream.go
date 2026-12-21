@@ -459,7 +459,7 @@ func (s *StreamService) GetStream(ctx context.Context, q model.StreamQuery) (*mo
 	entries := make([]streamEntry, 0)
 	switch q.Scope {
 	case "all", "topic", "social":
-		clusterEntries, err := s.loadClusterEntries(ctx, q)
+		clusterEntries, err := s.loadClusterEntries(ctx, q, limit, offset)
 		if err != nil {
 			return nil, err
 		}
@@ -1089,8 +1089,9 @@ type clusterRow struct {
 }
 
 // loadClusterEntries loads the cluster items matching a stream scope, with
-// every member article attached.
-func (s *StreamService) loadClusterEntries(ctx context.Context, q model.StreamQuery) ([]streamEntry, error) {
+// every member article attached. The scan is bounded by streamCandidateLimit
+// so a large archive never streams whole tables into memory.
+func (s *StreamService) loadClusterEntries(ctx context.Context, q model.StreamQuery, limit, offset int) ([]streamEntry, error) {
 	builder := &statementBuilder{}
 	conditions := make([]string, 0, 3)
 	switch q.Scope {
@@ -1135,7 +1136,9 @@ func (s *StreamService) loadClusterEntries(ctx context.Context, q model.StreamQu
 	COALESCE(cf.value, 0)
 FROM story_clusters sc
 LEFT JOIN feedback cf ON cf.target_type = 'cluster' AND cf.target_id = sc.id
-WHERE ` + strings.Join(conditions, "\n  AND ")
+WHERE ` + strings.Join(conditions, "\n  AND ") +
+		"\nORDER BY sc.last_published_at DESC, sc.id ASC" +
+		"\nLIMIT " + builder.arg(streamCandidateLimit(offset, limit))
 
 	rows, err := s.db.Query(ctx, sql, builder.args...)
 	if err != nil {
