@@ -935,7 +935,7 @@ func (a *App) runRetentionScheduler(ctx context.Context) {
 // enqueueRetentionPrune queues one retention pass deduped per UTC day.
 func (a *App) enqueueRetentionPrune(ctx context.Context, now time.Time) error {
 	dedupeKey := fmt.Sprintf("retention_prune:%s", now.UTC().Format("2006-01-02"))
-	return a.Queue.Enqueue(ctx, jobs.KindRetentionPrune, dedupeKey, struct{}{})
+	return a.Queue.EnqueueOnce(ctx, jobs.KindRetentionPrune, dedupeKey, struct{}{})
 }
 
 // enqueueDueSocialJobs schedules due timeline polls, follow syncs, and
@@ -1203,7 +1203,7 @@ func (a *App) enqueueEditionGeneration(ctx context.Context, now time.Time) error
 		return err
 	}
 	bucket := now.UTC().Unix() / int64(editionDedupeWindow/time.Second)
-	return a.Queue.Enqueue(ctx, jobs.KindEditionGenerate,
+	return a.Queue.EnqueueOnce(ctx, jobs.KindEditionGenerate,
 		fmt.Sprintf("edition_generate:%d", bucket), struct{}{})
 }
 
