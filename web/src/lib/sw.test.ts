@@ -47,8 +47,8 @@ describe('service worker security hygiene', () => {
     expect(swSource).toContain("const API_CACHE = 'edition-api-v4'")
   })
 
-  it('bumps the shell cache to v4 so legacy share query URLs are evicted on activate', () => {
-    expect(swSource).toContain("const SHELL_CACHE = 'edition-shell-v4'")
+  it('bumps the shell cache to v5 so pre-CSP cached shell HTML is evicted on activate', () => {
+    expect(swSource).toContain("const SHELL_CACHE = 'edition-shell-v5'")
   })
 
   it('never caches /api/settings/ responses in CacheStorage', () => {

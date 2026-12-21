@@ -6,6 +6,7 @@ All notable user-facing changes to Edition are documented here. **Settings -> Re
 
 ### Added
 - **`edition retry-jobs`:** Gives background jobs that failed for good a fresh start, so articles left ungrouped by an earlier AI outage can be grouped. Use `--kind` to pick one kind of job and `--dry-run` to only count them.
+- **Content-Security-Policy headers:** Edition now sends a `Content-Security-Policy` header on the app shell (`index.html`, `/`, and client-side routes) and on the service worker (`/sw.js`). Inline scripts are blocked except for the SHA-256 hash of Edition's own pre-paint theme script, computed from the served `index.html` at startup, while keeping Google Fonts, feed images, and offline sync working.
 
 ### Changed
 - **Consistent story ranking everywhere:** The reading stream, Front Page candidate selection, and offline reading now share one ranking formula, including the boost from followed, unmuted social accounts.
