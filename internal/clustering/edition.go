@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +16,7 @@ import (
 
 	"github.com/obra/edition/internal/db"
 	"github.com/obra/edition/internal/model"
+	"github.com/obra/edition/internal/ranking"
 )
 
 // ErrEditionEmpty reports that there are no active topics with stories in the
@@ -405,32 +405,17 @@ func (g *EditionGenerator) loadTopicStoriesInWindow(ctx context.Context, topicID
 		return nil, fmt.Errorf("iterate edition cluster candidates: %w", err)
 	}
 
+	clusterRows.Close()
+
 	membersByCluster, err := g.loadEditionClusterMembers(ctx, clusterIDs)
 	if err != nil {
 		return nil, err
 	}
 
-	stories := make([]editionStory, 0, len(clusters)+editionMaxStoriesPerTopic)
-	for _, cluster := range clusters {
-		members := membersByCluster[cluster.ID]
-		if len(members) == 0 {
-			continue
-		}
-		if len(members) > editionMaxClusterMembers {
-			members = members[:editionMaxClusterMembers]
-		}
-		stories = append(stories, editionStory{
-			Kind:        "cluster",
-			ID:          cluster.ID,
-			Headline:    cluster.Headline,
-			URL:         members[0].URL,
-			PublishedAt: cluster.LastPublished,
-			Excerpt:     storyTruncateRunes(strings.TrimSpace(cluster.OverviewMD), editionOverviewRunes),
-			RankScore:   editionRankScore(float32(cluster.Feedback), cluster.LastPublished, cluster.DistinctFeeds, now),
-			Articles:    members,
-		})
+	type articleCandidate struct {
+		article  editionStoryArticle
+		affinity float64
 	}
-
 	articleRows, err := g.db.Query(ctx, `
 		SELECT a.id, f.title, a.title, a.url, a.published_at,
 			COALESCE(a.content_text, ''), COALESCE(a.extracted_text, ''),
@@ -451,31 +436,64 @@ func (g *EditionGenerator) loadTopicStoriesInWindow(ctx context.Context, topicID
 	}
 	defer articleRows.Close()
 
+	articles := make([]articleCandidate, 0)
+	articleIDs := make([]int64, 0)
 	for articleRows.Next() {
 		var (
-			article       editionStoryArticle
+			candidate     articleCandidate
 			contentText   string
 			extractedText string
-			affinity      float64
 		)
-		if err := articleRows.Scan(&article.ID, &article.FeedTitle, &article.Title, &article.URL,
-			db.ScanTime(&article.PublishedAt), &contentText, &extractedText, &affinity); err != nil {
+		if err := articleRows.Scan(&candidate.article.ID, &candidate.article.FeedTitle, &candidate.article.Title, &candidate.article.URL,
+			db.ScanTime(&candidate.article.PublishedAt), &contentText, &extractedText, &candidate.affinity); err != nil {
 			return nil, fmt.Errorf("scan edition article candidate: %w", err)
 		}
-		article.Excerpt = storyPreferredExcerpt(contentText, extractedText, editionArticleExcerptRunes)
-		stories = append(stories, editionStory{
-			Kind:        "article",
-			ID:          article.ID,
-			Headline:    article.Title,
-			URL:         article.URL,
-			PublishedAt: article.PublishedAt,
-			Excerpt:     article.Excerpt,
-			RankScore:   editionRankScore(float32(affinity), article.PublishedAt, 1, now),
-			Articles:    []editionStoryArticle{article},
-		})
+		candidate.article.Excerpt = storyPreferredExcerpt(contentText, extractedText, editionArticleExcerptRunes)
+		articles = append(articles, candidate)
+		articleIDs = append(articleIDs, candidate.article.ID)
 	}
 	if err := articleRows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate edition article candidates: %w", err)
+	}
+	articleRows.Close()
+
+	clusterSharers, articleSharers, err := g.loadEditionFollowedSharerCounts(ctx, clusterIDs, articleIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	stories := make([]editionStory, 0, len(clusters)+len(articles))
+	for _, cluster := range clusters {
+		members := membersByCluster[cluster.ID]
+		if len(members) == 0 {
+			continue
+		}
+		if len(members) > editionMaxClusterMembers {
+			members = members[:editionMaxClusterMembers]
+		}
+		stories = append(stories, editionStory{
+			Kind:        "cluster",
+			ID:          cluster.ID,
+			Headline:    cluster.Headline,
+			URL:         members[0].URL,
+			PublishedAt: cluster.LastPublished,
+			Excerpt:     storyTruncateRunes(strings.TrimSpace(cluster.OverviewMD), editionOverviewRunes),
+			RankScore:   ranking.RankScoreAt(float64(cluster.Feedback), cluster.LastPublished, cluster.DistinctFeeds, clusterSharers[cluster.ID], now),
+			Articles:    members,
+		})
+	}
+
+	for _, candidate := range articles {
+		stories = append(stories, editionStory{
+			Kind:        "article",
+			ID:          candidate.article.ID,
+			Headline:    candidate.article.Title,
+			URL:         candidate.article.URL,
+			PublishedAt: candidate.article.PublishedAt,
+			Excerpt:     candidate.article.Excerpt,
+			RankScore:   ranking.RankScoreAt(candidate.affinity, candidate.article.PublishedAt, 1, articleSharers[candidate.article.ID], now),
+			Articles:    []editionStoryArticle{candidate.article},
+		})
 	}
 
 	sort.Slice(stories, func(i, j int) bool {
@@ -703,25 +721,50 @@ func (g *EditionGenerator) generateTopicBriefs(
 	return briefs, len(sourceIDs), nil
 }
 
-// editionRankScore mirrors the reading stream's rank score so a topic brief
-// surfaces the same stories the reader would see first. It lives here rather
-// than in service because clustering cannot depend on the service layer.
-func editionRankScore(affinity float32, publishedAt time.Time, distinctFeedCount int, now time.Time) float64 {
-	clamped := float64(affinity)
-	if clamped > 1 {
-		clamped = 1
-	} else if clamped < -1 {
-		clamped = -1
+func (g *EditionGenerator) loadEditionFollowedSharerCounts(ctx context.Context, clusterIDs, articleIDs []int64) (map[int64]int, map[int64]int, error) {
+	clusterCounts := make(map[int64]int, len(clusterIDs))
+	articleCounts := make(map[int64]int, len(articleIDs))
+	if len(clusterIDs) == 0 && len(articleIDs) == 0 {
+		return clusterCounts, articleCounts, nil
 	}
-	ageHours := now.Sub(publishedAt).Hours()
-	if ageHours < 0 {
-		ageHours = 0
+	cJSON, aJSON := db.JSONInt64s(clusterIDs), db.JSONInt64s(articleIDs)
+	rows, err := g.db.Query(ctx, `SELECT 'cluster', COALESCE(spa.cluster_id, sca.cluster_id), COUNT(DISTINCT sp.author_id)
+		FROM social_post_attachments spa
+		JOIN social_posts sp ON sp.id = spa.social_post_id
+		JOIN social_accounts sa ON sa.id = sp.author_id
+		LEFT JOIN story_cluster_articles sca ON sca.article_id = spa.article_id
+		WHERE sa.is_followed = 1 AND sa.muted = 0
+			AND (spa.cluster_id IN (SELECT value FROM json_each(?)) OR sca.cluster_id IN (SELECT value FROM json_each(?)))
+		GROUP BY 2
+		UNION ALL
+		SELECT 'article', spa.article_id, COUNT(DISTINCT sp.author_id)
+		FROM social_post_attachments spa
+		JOIN social_posts sp ON sp.id = spa.social_post_id
+		JOIN social_accounts sa ON sa.id = sp.author_id
+		WHERE sa.is_followed = 1 AND sa.muted = 0
+			AND spa.article_id IN (SELECT value FROM json_each(?))
+		GROUP BY 2`, cJSON, cJSON, aJSON)
+	if err != nil {
+		return nil, nil, fmt.Errorf("load edition followed sharer counts: %w", err)
 	}
-	feeds := distinctFeedCount
-	if feeds < 1 {
-		feeds = 1
+	defer rows.Close()
+	for rows.Next() {
+		var kind string
+		var id int64
+		var count int
+		if err := rows.Scan(&kind, &id, &count); err != nil {
+			return nil, nil, fmt.Errorf("scan edition followed sharer count: %w", err)
+		}
+		if kind == "cluster" {
+			clusterCounts[id] = count
+		} else {
+			articleCounts[id] = count
+		}
 	}
-	return 2.0*clamped + math.Exp(-ageHours/36.0) + 0.35*math.Log(float64(feeds))
+	if err := rows.Err(); err != nil {
+		return nil, nil, fmt.Errorf("iterate edition followed sharer counts: %w", err)
+	}
+	return clusterCounts, articleCounts, nil
 }
 
 func (g *EditionGenerator) generateBlurb(ctx context.Context, briefs []model.EditionTopicBrief, periodStart, periodEnd time.Time) (string, string, error) {

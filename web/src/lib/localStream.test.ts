@@ -1,6 +1,7 @@
+import scoreFixtures from '../../../internal/ranking/testdata/scores.json'
 import { describe, expect, it } from 'vitest'
 import type { Article, SidebarData, SyncCluster } from '../api/types'
-import { queryLocalStream } from './localStream'
+import { computeRankScore, queryLocalStream } from './localStream'
 import type { LocalCorpus } from './offlineStore'
 
 const NOW = Date.parse('2026-11-28T12:00:00Z')
@@ -631,5 +632,63 @@ describe('queryLocalStream', () => {
     expect(afterReads.sidebar?.feeds.find((f) => f.id === 51)?.unread_count).toBe(1)
     expect(afterReads.sidebar?.all_unread).toBe(2)
     expect(afterReads.sidebar?.social_unread).toBe(1)
+  })
+})
+
+describe('computeRankScore', () => {
+  it('matches shared ranking fixtures to 1e-9', () => {
+    const nowMs = Date.parse('2026-12-21T12:00:00Z')
+    expect(scoreFixtures.length).toBeGreaterThan(0)
+    for (const tc of scoreFixtures) {
+      const publishedAt = new Date(nowMs - tc.age_hours * 3_600_000).toISOString()
+      const got = computeRankScore(
+        tc.affinity,
+        publishedAt,
+        tc.distinct_feed_count,
+        nowMs,
+        tc.followed_sharer_count,
+      )
+      expect(Math.abs(got - tc.expected), tc.name).toBeLessThanOrEqual(1e-9)
+    }
+  })
+
+  it('defaults missing followed_sharer_count to 0 and boosts articles and clusters that have it', () => {
+    const publishedAt = '2026-11-28T11:00:00Z'
+    const boostedCorpus: LocalCorpus = {
+      ...baseCorpus,
+      clusters: [
+        { ...cluster, id: 100, headline: 'Unshared cluster', followed_sharer_count: undefined },
+        { ...cluster, id: 101, headline: 'Shared cluster', followed_sharer_count: 3, article_ids: [12] },
+      ],
+      articles: [
+        makeArticle(10, { feed_id: 2, published_at: publishedAt }),
+        makeArticle(11, { feed_id: 1, published_at: publishedAt }),
+        makeArticle(12, { feed_id: 1, published_at: publishedAt }),
+        makeArticle(20, { title: 'Unshared article', published_at: publishedAt }),
+        makeArticle(21, { title: 'Shared article', published_at: publishedAt, followed_sharer_count: 4 }),
+      ],
+    }
+
+    const result = queryLocalStream(
+      boostedCorpus,
+      { scope: 'all', sort: 'ranked', filter: 'unread' },
+      NOW,
+    )
+    expect(result.page.items.map((i) => `${i.kind}:${i.id}`)).toEqual([
+      'cluster:101',
+      'cluster:100',
+      'article:21',
+      'article:20',
+    ])
+    const unsharedCluster = result.page.items.find((i) => i.kind === 'cluster' && i.id === 100)!
+    const unsharedArticle = result.page.items.find((i) => i.kind === 'article' && i.id === 20)!
+    expect(unsharedCluster.rank_score).toBeCloseTo(
+      computeRankScore(cluster.affinity_score, cluster.published_at, cluster.distinct_feed_count, NOW, 0),
+      9,
+    )
+    expect(unsharedArticle.rank_score).toBeCloseTo(
+      computeRankScore(0, publishedAt, 1, NOW, 0),
+      9,
+    )
   })
 })

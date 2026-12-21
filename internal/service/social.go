@@ -299,7 +299,7 @@ func (s *SocialService) ConnectJSONFeed(ctx context.Context, in ConnectJSONFeedI
 			if _, err := tx.Exec(ctx, `DELETE FROM social_follows WHERE source_id = ?`, id); err != nil {
 				return err
 			}
-			return recomputeFollowedTx(ctx, tx, `is_followed = ?`, 1)
+			return recomputeFollowedTx(ctx, tx, db.FormatTime(s.now()), `is_followed = ?`, 1)
 		}); err != nil {
 			return model.SocialSource{}, fmt.Errorf("clear jsonfeed follows: %w", err)
 		}
@@ -310,9 +310,58 @@ func (s *SocialService) ConnectJSONFeed(ctx context.Context, in ConnectJSONFeedI
 	return scanSocialSource(s.db.QueryRow(ctx, selectSocialSourceSQL+` WHERE ss.id = ?`, id))
 }
 
-func recomputeFollowedTx(ctx context.Context, tx *db.Tx, filterSQL string, args ...any) error {
-	_, err := tx.Exec(ctx, `UPDATE social_accounts SET is_followed = CASE WHEN EXISTS (SELECT 1 FROM social_follows sf JOIN social_sources ss ON ss.id = sf.source_id WHERE sf.account_id = social_accounts.id AND ss.enabled = 1) THEN 1 ELSE 0 END WHERE `+filterSQL, args...)
+func bumpSocialTargetsTx(ctx context.Context, tx *db.Tx, nowStr string, accountIDs []int64) error {
+	if len(accountIDs) == 0 {
+		return nil
+	}
+	idsJSON := db.JSONInt64s(accountIDs)
+	if _, err := tx.Exec(ctx, `
+		UPDATE articles
+		SET state_updated_at = ?
+		WHERE id IN (
+			SELECT spa.article_id
+			FROM social_post_attachments spa
+			JOIN social_posts sp ON sp.id = spa.social_post_id
+			WHERE sp.author_id IN (SELECT value FROM json_each(?))
+			  AND spa.article_id IS NOT NULL
+		)`, nowStr, idsJSON); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `
+		UPDATE story_clusters
+		SET updated_at = ?
+		WHERE id IN (
+			SELECT spa.cluster_id
+			FROM social_post_attachments spa
+			JOIN social_posts sp ON sp.id = spa.social_post_id
+			WHERE sp.author_id IN (SELECT value FROM json_each(?))
+			  AND spa.cluster_id IS NOT NULL
+		)`, nowStr, idsJSON)
 	return err
+}
+
+func recomputeFollowedTx(ctx context.Context, tx *db.Tx, nowStr string, filterSQL string, args ...any) error {
+	const followedExpr = `CASE WHEN EXISTS (SELECT 1 FROM social_follows sf JOIN social_sources ss ON ss.id = sf.source_id WHERE sf.account_id = social_accounts.id AND ss.enabled = 1) THEN 1 ELSE 0 END`
+	rows, err := tx.WriteQuery(ctx, `UPDATE social_accounts SET is_followed = `+followedExpr+` WHERE (`+filterSQL+`) AND is_followed != `+followedExpr+` RETURNING id`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var changedIDs []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		changedIDs = append(changedIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	return bumpSocialTargetsTx(ctx, tx, nowStr, changedIDs)
 }
 
 func (s *SocialService) UpdateSource(ctx context.Context, id int64, patch SocialSourcePatch) (model.SocialSource, error) {
@@ -395,16 +444,17 @@ func (s *SocialService) UpdateSource(ctx context.Context, id int64, patch Social
 			enabled = *patch.Enabled
 		}
 		cfgRaw, _ := json.Marshal(cfg)
-		if _, err := tx.Exec(ctx, `UPDATE social_sources SET enabled = ?, config_json = ?, credentials_enc = ?, updated_at = ? WHERE id = ?`, enabled, string(cfgRaw), newEnc, db.FormatTime(s.now()), id); err != nil {
+		nowStr := db.FormatTime(s.now())
+		if _, err := tx.Exec(ctx, `UPDATE social_sources SET enabled = ?, config_json = ?, credentials_enc = ?, updated_at = ? WHERE id = ?`, enabled, string(cfgRaw), newEnc, nowStr, id); err != nil {
 			return err
 		}
 		if len(affectedAccountIDs) > 0 {
-			if err := recomputeFollowedTx(ctx, tx, `id IN (SELECT value FROM json_each(?))`, db.JSONInt64s(affectedAccountIDs)); err != nil {
+			if err := recomputeFollowedTx(ctx, tx, nowStr, `id IN (SELECT value FROM json_each(?))`, db.JSONInt64s(affectedAccountIDs)); err != nil {
 				return err
 			}
 		}
 		if enabledChanged {
-			return recomputeFollowedTx(ctx, tx, `id IN (SELECT account_id FROM social_follows WHERE source_id = ?)`, id)
+			return recomputeFollowedTx(ctx, tx, nowStr, `id IN (SELECT account_id FROM social_follows WHERE source_id = ?)`, id)
 		}
 		return nil
 	}); err != nil {
@@ -422,7 +472,7 @@ func (s *SocialService) DisconnectSource(ctx context.Context, id int64) error {
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotFound
 		}
-		return recomputeFollowedTx(ctx, tx, `is_followed = ?`, 1)
+		return recomputeFollowedTx(ctx, tx, db.FormatTime(s.now()), `is_followed = ?`, 1)
 	})
 }
 
@@ -456,17 +506,7 @@ func (s *SocialService) SetAccountMuted(ctx context.Context, accountID int64, mu
 		if n, _ := res.RowsAffected(); n == 0 {
 			return ErrNotFound
 		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE articles
-			SET state_updated_at = ?
-			WHERE id IN (
-				SELECT spa.article_id
-				FROM social_post_attachments spa
-				JOIN social_posts sp ON sp.id = spa.social_post_id
-				WHERE sp.author_id = ?
-				  AND spa.article_id IS NOT NULL
-				  AND spa.match_kind IN ('link', 'quote_link')
-			)`, nowStr, accountID); err != nil {
+		if err := bumpSocialTargetsTx(ctx, tx, nowStr, []int64{accountID}); err != nil {
 			return err
 		}
 		acct, err = scanSocialAccount(tx.QueryRow(ctx, `SELECT id, platform, remote_id, handle, display_name, avatar_url, profile_url, is_followed, muted, affinity_bias, updated_at FROM social_accounts WHERE id = ?`, accountID))
@@ -893,7 +933,7 @@ func (s *SocialService) RunSyncFollows(ctx context.Context, sourceID int64) erro
 					return err
 				}
 			}
-			if err := recomputeFollowedTx(ctx, tx, `platform = ?`, srcCfg.Platform); err != nil {
+			if err := recomputeFollowedTx(ctx, tx, nowStr, `platform = ?`, srcCfg.Platform); err != nil {
 				return err
 			}
 			_, err := tx.Exec(ctx, `UPDATE social_sources SET follows_synced_at = ?, last_error = '', error_count = 0, updated_at = ? WHERE id = ?`, nowStr, nowStr, sourceID)

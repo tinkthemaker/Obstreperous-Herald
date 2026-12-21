@@ -20,6 +20,7 @@ const ACTIVE_CACHES = new Set([
 const MAX_CACHED_IMAGES = 150
 const OFFLINE_DB_NAME = 'edition-offline-v2'
 const OFFLINE_DB_VERSION = 1
+const SYNC_SCHEMA_VERSION = 2
 const MAX_CACHED_ARTICLES = 600
 const FULL_RESYNC_WINDOW_MS = 13 * 24 * 60 * 60 * 1000
 const BACKGROUND_SYNC_TAG = 'edition-sync-outbox'
@@ -343,10 +344,12 @@ async function applySnapshotInSW(db, snapshot) {
     })
   }
 
-  const [allClusters, allArticles] = await Promise.all([
+  const [allClusters, allArticles, existingMetaRow] = await Promise.all([
     idbReq(clusterStore.getAll()),
     idbReq(articleStore.getAll()),
+    idbReq(metaStore.get('sync_meta')),
   ])
+  const existingMeta = existingMetaRow && existingMetaRow.value
 
   let evicted = 0
   if (allArticles.length > MAX_CACHED_ARTICLES) {
@@ -376,6 +379,9 @@ async function applySnapshotInSW(db, snapshot) {
       lastSyncedAt: new Date(now).toISOString(),
       articleCount: allArticles.length - evicted,
       clusterCount: allClusters.length,
+      schemaVersion: snapshot.full
+        ? SYNC_SCHEMA_VERSION
+        : ((existingMeta && existingMeta.schemaVersion) ?? 1),
     },
     updatedAt: now,
   })
@@ -400,7 +406,8 @@ async function runBackgroundSyncInSW(pullDelta) {
         Boolean(syncMeta && syncMeta.cursor) &&
         Number.isFinite(cursorMs) &&
         Date.now() - cursorMs <= FULL_RESYNC_WINDOW_MS &&
-        (syncMeta.articleCount || 0) > 0
+        (syncMeta.articleCount || 0) > 0 &&
+        ((syncMeta && syncMeta.schemaVersion) ?? 1) >= SYNC_SCHEMA_VERSION
 
       const syncUrl = cursorFresh
         ? `/api/sync?since=${encodeURIComponent(syncMeta.cursor)}`

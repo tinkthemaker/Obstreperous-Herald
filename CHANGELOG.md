@@ -7,6 +7,10 @@ All notable user-facing changes to Edition are documented here. **Settings -> Re
 ### Added
 - **`edition retry-jobs`:** Gives background jobs that failed for good a fresh start, so articles left ungrouped by an earlier AI outage can be grouped. Use `--kind` to pick one kind of job and `--dry-run` to only count them.
 
+### Changed
+- **Consistent story ranking everywhere:** The reading stream, Front Page candidate selection, and offline reading now share one ranking formula, including the boost from followed, unmuted social accounts.
+- **Offline social boost syncing:** Synced articles and story clusters now include `followed_sharer_count`, existing offline caches run one automatic full sync on upgrade to backfill it (defaulting to 0 until that finishes), and delta sync updates stories when backlink, semantic, or direct cluster attachments and author follow or mute states change.
+
 ### Fixed
 - **Lost work during AI outages:** Edition used to give up on an article after about 15 seconds of AI provider trouble and never grouped it into stories or topics. It now keeps trying for up to 7 days, including when a key is rejected or a quota runs out, and retries right away after a restart.
 
