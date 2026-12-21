@@ -1,5 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react'
-import { lazy, Suspense } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ChunkErrorBoundary, isChunkLoadError } from './ChunkErrorBoundary'
 
@@ -145,5 +145,91 @@ describe('ChunkErrorBoundary', () => {
       })
       consoleError.mockRestore()
     }
+  })
+
+  it('traps Tab and Shift+Tab focus between Close and Reload buttons', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const BrokenLazy = lazy(() =>
+      Promise.reject(
+        new TypeError('Failed to fetch dynamically imported module: /assets/SettingsModal.js'),
+      ),
+    )
+
+    render(
+      <ChunkErrorBoundary label="Settings" onClose={vi.fn()}>
+        <Suspense fallback={<div>Loading...</div>}>
+          <BrokenLazy />
+        </Suspense>
+      </ChunkErrorBoundary>,
+    )
+
+    const reloadButton = await screen.findByRole('button', { name: 'Reload' })
+    const closeButton = screen.getByRole('button', { name: 'Close' })
+    expect(reloadButton).toHaveFocus()
+
+    const tabFromReload = fireEvent.keyDown(reloadButton, { key: 'Tab' })
+    expect(tabFromReload).toBe(false)
+    expect(closeButton).toHaveFocus()
+
+    const shiftTabFromClose = fireEvent.keyDown(closeButton, {
+      key: 'Tab',
+      shiftKey: true,
+    })
+    expect(shiftTabFromClose).toBe(false)
+    expect(reloadButton).toHaveFocus()
+
+    const shiftTabFromReload = fireEvent.keyDown(reloadButton, {
+      key: 'Tab',
+      shiftKey: true,
+    })
+    expect(shiftTabFromReload).toBe(false)
+    expect(closeButton).toHaveFocus()
+
+    const tabFromClose = fireEvent.keyDown(closeButton, { key: 'Tab' })
+    expect(tabFromClose).toBe(false)
+    expect(reloadButton).toHaveFocus()
+
+    consoleError.mockRestore()
+  })
+
+  it('restores focus to the triggering element when the dialog closes', async () => {
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    function ExplodingChild(): never {
+      throw new Error('Failed to fetch dynamically imported module: /assets/SettingsModal.js')
+    }
+
+    function Harness() {
+      const [open, setOpen] = useState(false)
+      return (
+        <>
+          <button type="button" onClick={() => setOpen(true)}>
+            Open Settings
+          </button>
+          {open && (
+            <ChunkErrorBoundary label="Settings" onClose={() => setOpen(false)}>
+              <ExplodingChild />
+            </ChunkErrorBoundary>
+          )}
+        </>
+      )
+    }
+
+    render(<Harness />)
+
+    const triggerButton = screen.getByRole('button', { name: 'Open Settings' })
+    triggerButton.focus()
+    expect(triggerButton).toHaveFocus()
+
+    fireEvent.click(triggerButton)
+
+    const reloadButton = await screen.findByRole('button', { name: 'Reload' })
+    expect(reloadButton).toHaveFocus()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+    expect(triggerButton).toHaveFocus()
+
+    consoleError.mockRestore()
   })
 })

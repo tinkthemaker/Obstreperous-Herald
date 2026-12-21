@@ -45,20 +45,49 @@ function ChunkErrorDialog({
   onClose: () => void
   onReload: () => void
 }): JSX.Element {
+  const closeButtonRef = useRef<HTMLButtonElement>(null)
   const reloadButtonRef = useRef<HTMLButtonElement>(null)
+  const onCloseRef = useRef(onClose)
 
   useEffect(() => {
+    onCloseRef.current = onClose
+  }, [onClose])
+
+  useEffect(() => {
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
     reloadButtonRef.current?.focus()
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') {
         event.preventDefault()
         event.stopPropagation()
-        onClose()
+        onCloseRef.current()
+        return
+      }
+      if (event.key === 'Tab') {
+        const closeButton = closeButtonRef.current
+        const reloadButton = reloadButtonRef.current
+        if (!closeButton || !reloadButton) return
+        event.preventDefault()
+        if (event.shiftKey) {
+          if (document.activeElement === closeButton) {
+            reloadButton.focus()
+          } else {
+            closeButton.focus()
+          }
+        } else if (document.activeElement === reloadButton) {
+          closeButton.focus()
+        } else {
+          reloadButton.focus()
+        }
       }
     }
     document.addEventListener('keydown', handleKeyDown)
-    return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [onClose])
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown)
+      previouslyFocused?.focus()
+    }
+  }, [])
 
   return (
     <div
@@ -90,6 +119,7 @@ function ChunkErrorDialog({
         </p>
         <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
           <button
+            ref={closeButtonRef}
             type="button"
             onClick={onClose}
             className="inline-flex min-h-[44px] items-center rounded-lg border border-border bg-canvas px-3.5 text-[13px] font-medium text-prose transition-colors duration-150 hover:bg-surface-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-cobalt sm:min-h-[36px]"
