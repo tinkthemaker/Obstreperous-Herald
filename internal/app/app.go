@@ -76,6 +76,8 @@ const (
 	socialBacklinkBatchLimit = 15
 	// retentionInterval is how often automatic retention runs when enabled.
 	retentionInterval = 24 * time.Hour
+	// jobCleanupInterval is how often finished jobs are cleaned up.
+	jobCleanupInterval = 24 * time.Hour
 )
 
 // App holds every wired subsystem of an Edition server.
@@ -264,7 +266,7 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 		"bluesky":  blueskyConnector,
 		"jsonfeed": jsonFeedConnector,
 		"feedback": feedbackConnector,
-	}, queue, aiReady)
+	}, queue, aiReady).WithEmbedModel(cfg.EmbedModel)
 	socialClusterer := clustering.NewSocialClusterer(d, embedder, decider, promptService, clustering.SocialClusterConfig{
 		EmbedModel:   cfg.EmbedModel,
 		DeciderModel: cfg.DeciderModel,
@@ -827,6 +829,12 @@ func (a *App) RunServer(ctx context.Context) error {
 		a.runSocialScheduler(ctx)
 	}()
 
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		a.runJobCleanup(ctx)
+	}()
+
 	if a.Cfg.RetentionEnabled() {
 		wg.Add(1)
 		go func() {
@@ -911,6 +919,36 @@ func (a *App) runSocialScheduler(ctx context.Context) {
 	}
 }
 
+// runJobCleanup deletes old finished jobs at startup and every
+// jobCleanupInterval whether or not article retention is enabled.
+func (a *App) runJobCleanup(ctx context.Context) {
+	a.cleanupFinishedJobs(ctx)
+
+	ticker := time.NewTicker(jobCleanupInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.cleanupFinishedJobs(ctx)
+		}
+	}
+}
+
+func (a *App) cleanupFinishedJobs(ctx context.Context) {
+	deleted, err := a.Queue.CleanupFinished(ctx, false)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("cleanup finished jobs", "error", err)
+		}
+		return
+	}
+	if deleted > 0 {
+		slog.Info("cleaned up finished jobs", "deleted", deleted)
+	}
+}
+
 // runRetentionScheduler enqueues one retention pass at startup and every
 // retentionInterval thereafter.
 func (a *App) runRetentionScheduler(ctx context.Context) {
@@ -935,7 +973,7 @@ func (a *App) runRetentionScheduler(ctx context.Context) {
 // enqueueRetentionPrune queues one retention pass deduped per UTC day.
 func (a *App) enqueueRetentionPrune(ctx context.Context, now time.Time) error {
 	dedupeKey := fmt.Sprintf("retention_prune:%s", now.UTC().Format("2006-01-02"))
-	return a.Queue.Enqueue(ctx, jobs.KindRetentionPrune, dedupeKey, struct{}{})
+	return a.Queue.EnqueueOnce(ctx, jobs.KindRetentionPrune, dedupeKey, struct{}{})
 }
 
 // enqueueDueSocialJobs schedules due timeline polls, follow syncs, and
@@ -1203,7 +1241,7 @@ func (a *App) enqueueEditionGeneration(ctx context.Context, now time.Time) error
 		return err
 	}
 	bucket := now.UTC().Unix() / int64(editionDedupeWindow/time.Second)
-	return a.Queue.Enqueue(ctx, jobs.KindEditionGenerate,
+	return a.Queue.EnqueueOnce(ctx, jobs.KindEditionGenerate,
 		fmt.Sprintf("edition_generate:%d", bucket), struct{}{})
 }
 

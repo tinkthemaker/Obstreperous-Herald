@@ -81,11 +81,20 @@ type SocialService struct {
 	connectors map[string]social.SocialConnector
 	queue      model.JobEnqueuer
 	aiReady    bool
+	embedModel string
 	now        func() time.Time
 }
 
 func NewSocialService(d *db.DB, connectors map[string]social.SocialConnector, queue model.JobEnqueuer, aiReady bool) *SocialService {
 	return &SocialService{db: d, connectors: connectors, queue: queue, aiReady: aiReady, now: func() time.Time { return time.Now().UTC() }}
+}
+
+// WithEmbedModel scopes duplicate-embed checks during ingest to embeddings
+// stored for modelName. When empty, any existing embedding row suppresses
+// re-enqueueing after finished jobs are cleaned up.
+func (s *SocialService) WithEmbedModel(modelName string) *SocialService {
+	s.embedModel = modelName
+	return s
 }
 
 func (s *SocialService) HasFollows(platform string) bool {
@@ -694,7 +703,14 @@ func (s *SocialService) ingestItemsTx(ctx context.Context, tx *db.Tx, sourceID i
 
 		eligibleEmbed := post.SourceKind != "search" && (authorFollowed || isCuratedFeedbackKind(post.SourceKind))
 		if len(post.OutboundURLs) == 0 && eligibleEmbed && s.aiReady && shouldEmbedLinklessPostTx(ctx, tx, plat, authorID, post) {
-			pending = append(pending, queuedSocialJob{JobKindSocialEmbedPost, fmt.Sprintf("social_embed_post:%d", postID), map[string]int64{"social_post_id": postID}})
+			var alreadyEmbedded bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM social_post_embeddings WHERE social_post_id = ? AND (? = '' OR model = ?))`,
+				postID, s.embedModel, s.embedModel).Scan(&alreadyEmbedded); err != nil {
+				return res, nil, fmt.Errorf("check social post embedding: %w", err)
+			}
+			if !alreadyEmbedded {
+				pending = append(pending, queuedSocialJob{JobKindSocialEmbedPost, fmt.Sprintf("social_embed_post:%d", postID), map[string]int64{"social_post_id": postID}})
+			}
 		}
 	}
 	return res, pending, nil

@@ -1460,6 +1460,104 @@ func TestPollerFailureSkipsUnsubscribedFeed(t *testing.T) {
 	}
 }
 
+type pollerRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f pollerRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+// TestPollerPollDueFeedsContainsPanic proves a panic while polling one feed is
+// recovered, recorded as a failure with exponential backoff based on that
+// feed's current error_count, and does not stop other due feeds from updating.
+func TestPollerPollDueFeedsContainsPanic(t *testing.T) {
+	d := db.NewTestDB(t)
+	ctx := context.Background()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Healthy Feed</title>
+    <link>http://%s</link>
+    <description>fixture</description>
+    <item>
+      <title>Healthy story</title>
+      <link>http://%s/healthy-story</link>
+      <guid>healthy-story-guid</guid>
+      <description><![CDATA[<p>Still polled after sibling panic.</p>]]></description>
+    </item>
+  </channel>
+</rss>
+`, r.Host, r.Host)
+	}))
+	defer srv.Close()
+
+	var panicFeedID, healthyFeedID int64
+	if err := d.WriteQueryRow(ctx,
+		`INSERT INTO feeds (url, title, error_count) VALUES (?, 'Panic Feed', 1) RETURNING id`,
+		srv.URL+"/panic",
+	).Scan(&panicFeedID); err != nil {
+		t.Fatalf("insert panic feed: %v", err)
+	}
+	if err := d.WriteQueryRow(ctx,
+		`INSERT INTO feeds (url, title) VALUES (?, 'Healthy Feed') RETURNING id`,
+		srv.URL+"/ok",
+	).Scan(&healthyFeedID); err != nil {
+		t.Fatalf("insert healthy feed: %v", err)
+	}
+
+	baseTransport := srv.Client().Transport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
+	}
+	client := &http.Client{
+		Transport: pollerRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/panic" {
+				panic("transport exploded")
+			}
+			return baseTransport.RoundTrip(r)
+		}),
+	}
+
+	start := time.Now().UTC()
+	poller := NewPoller(d, client, &pollerTestEnqueuer{}, 1)
+	poller.pollDueFeeds(ctx)
+
+	panicState := pollerTestLoadFeed(t, d, panicFeedID)
+	if panicState.errorCount != 2 {
+		t.Errorf("panic feed error_count = %d, want 2", panicState.errorCount)
+	}
+	if !strings.Contains(panicState.lastError, "poll panic:") || !strings.Contains(panicState.lastError, "transport exploded") {
+		t.Errorf("panic feed last_error = %q, want poll panic message", panicState.lastError)
+	}
+	if panicState.lastPolledAt == nil {
+		t.Error("panic feed last_polled_at is NULL, want timestamp")
+	}
+	if panicState.nextPollAt == nil {
+		t.Fatal("panic feed next_poll_at is NULL, want exponential backoff")
+	}
+	// With error_count incremented from 1 to 2, backoff should be 30 minutes.
+	wait := panicState.nextPollAt.Sub(start)
+	if wait < 25*time.Minute || wait > 35*time.Minute {
+		t.Errorf("panic feed backoff = %v, want ~30m", wait)
+	}
+
+	healthyState := pollerTestLoadFeed(t, d, healthyFeedID)
+	if healthyState.errorCount != 0 {
+		t.Errorf("healthy feed error_count = %d, want 0", healthyState.errorCount)
+	}
+	if healthyState.lastError != "" {
+		t.Errorf("healthy feed last_error = %q, want empty", healthyState.lastError)
+	}
+	if healthyState.lastPolledAt == nil {
+		t.Error("healthy feed last_polled_at is NULL, want timestamp")
+	}
+	if got := pollerTestCountArticles(t, d, healthyFeedID); got != 1 {
+		t.Errorf("healthy feed article count = %d, want 1", got)
+	}
+}
+
 func TestExtractItemLinkedURLsFiltersSelfBareMediaAndShareIntents(t *testing.T) {
 	item := &gofeed.Item{
 		Links: []string{

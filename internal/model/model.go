@@ -460,6 +460,8 @@ type HealthStatus struct {
 	Version              string     `json:"version,omitempty"`
 	DBOK                 bool       `json:"db_ok"`
 	PendingJobs          int64      `json:"pending_jobs"`
+	FailedJobs           int64      `json:"failed_jobs"`
+	DelayedJobs          int64      `json:"delayed_jobs"`
 	FeedCount            int64      `json:"feed_count"`
 	ArticleCount         int64      `json:"article_count"`
 	EmbeddedArticleCount int64      `json:"embedded_article_count"`

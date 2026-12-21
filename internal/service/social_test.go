@@ -2216,3 +2216,193 @@ func TestSocialSourceFollowsCountDistinctAccounts(t *testing.T) {
 		t.Fatalf("FollowsCount = %d (sources=%+v), want 2 distinct accounts", sources[0].FollowsCount, sources)
 	}
 }
+
+func TestSocialFeedbackReingestSkipsAlreadyEmbeddedPostAfterJobCleanup(t *testing.T) {
+	d := db.NewTestDB(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	const (
+		fbTok      = "fb-embed-cleanup-tok"
+		embedModel = "test-embed-v1"
+	)
+
+	var (
+		mu       sync.Mutex
+		etag     = `"v1"`
+		items    []map[string]any
+		postedAt = db.FormatTime(now.Add(-2 * time.Hour))
+	)
+	embeddedItem := map[string]any{
+		"id":             "https://x.com/alice/status/101",
+		"url":            "https://x.com/alice/status/101",
+		"content_text":   "This linkless feedback post is definitely longer than fifty runes and already embedded.",
+		"date_published": postedAt,
+		"authors":        []map[string]any{{"name": "Alice"}},
+		"_feedback": map[string]any{
+			"platform":      "x",
+			"remote_id":     "101",
+			"source_kind":   "following",
+			"author_id":     "alice-id",
+			"author_handle": "alice",
+			"author_name":   "Alice",
+		},
+	}
+	unembeddedItem := map[string]any{
+		"id":             "https://x.com/bob/status/102",
+		"url":            "https://x.com/bob/status/102",
+		"content_text":   "This second linkless feedback post is also longer than fifty runes and still needs embedding.",
+		"date_published": postedAt,
+		"authors":        []map[string]any{{"name": "Bob"}},
+		"_feedback": map[string]any{
+			"platform":      "x",
+			"remote_id":     "102",
+			"source_kind":   "following",
+			"author_id":     "bob-id",
+			"author_handle": "bob",
+			"author_name":   "Bob",
+		},
+	}
+	otherModelItem := map[string]any{
+		"id":             "https://x.com/carol/status/103",
+		"url":            "https://x.com/carol/status/103",
+		"content_text":   "This third linkless feedback post was embedded with an older model and should be re-embedded.",
+		"date_published": postedAt,
+		"authors":        []map[string]any{{"name": "Carol"}},
+		"_feedback": map[string]any{
+			"platform":      "x",
+			"remote_id":     "103",
+			"source_kind":   "following",
+			"author_id":     "carol-id",
+			"author_handle": "carol",
+			"author_name":   "Carol",
+		},
+	}
+	items = []map[string]any{embeddedItem, unembeddedItem, otherModelItem}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/feeds/" + fbTok + "/all.opml":
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<opml version="2.0"><body><outline text="X" type="rss" xmlUrl="` + "http://" + r.Host + `/feeds/` + fbTok + `/x/following.json"/></body></opml>`))
+		case "/feeds/" + fbTok + "/sources.json":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version":   1,
+				"generator": "Feedback",
+				"sources": []map[string]any{
+					{"id": 1, "platform": "x", "kind": "following", "title": "X Following", "slug": "following", "stored_item_count": len(items)},
+				},
+			})
+		case "/feeds/" + fbTok + "/x/following.json":
+			mu.Lock()
+			curETag := etag
+			curItems := append([]map[string]any(nil), items...)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", curETag)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"version": "https://jsonfeed.org/version/1.1",
+				"title":   "X Following",
+				"items":   curItems,
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	queue := jobs.NewQueue(d)
+	fbConn := social.NewFeedbackConnector(social.JSONFeedOptions{HTTPClient: srv.Client()})
+	svc := service.NewSocialService(d, map[string]social.SocialConnector{"feedback": fbConn}, queue, true).
+		WithEmbedModel(embedModel).
+		WithClock(func() time.Time { return now })
+
+	src, err := svc.ConnectFeedback(ctx, service.ConnectFeedbackInput{
+		URL: srv.URL + "/feeds/" + fbTok + "/all.opml",
+	})
+	if err != nil {
+		t.Fatalf("ConnectFeedback: %v", err)
+	}
+	if err := svc.RunPollTimeline(ctx, src.ID); err != nil {
+		t.Fatalf("initial RunPollTimeline: %v", err)
+	}
+
+	postIDFor := func(remoteID string) int64 {
+		var id int64
+		if err := d.QueryRow(ctx, `SELECT id FROM social_posts WHERE platform = 'x' AND remote_id = ?`, remoteID).Scan(&id); err != nil {
+			t.Fatalf("lookup social post %s: %v", remoteID, err)
+		}
+		return id
+	}
+	embeddedPostID := postIDFor("101")
+	unembeddedPostID := postIDFor("102")
+	otherModelPostID := postIDFor("103")
+
+	// Mark all initial embed jobs as done >7 days ago so CleanupFinished removes them.
+	oldTime := db.FormatTime(now.Add(-jobs.DoneJobMaxAge - time.Hour))
+	if _, err := d.Exec(ctx, `UPDATE jobs SET status = 'done', created_at = ?, run_after = ? WHERE kind = ?`,
+		oldTime, oldTime, service.JobKindSocialEmbedPost); err != nil {
+		t.Fatalf("age done embed jobs: %v", err)
+	}
+
+	// Only post 101 has an embedding for the configured model; post 102 has none;
+	// post 103 has an embedding for a different model.
+	vec := db.EncodeVector([]float32{0.5, 0.5})
+	execSeed(t, d, `INSERT INTO social_post_embeddings (social_post_id, model, dims, vector, created_at) VALUES (?, ?, 2, ?, ?), (?, ?, 2, ?, ?)`,
+		embeddedPostID, embedModel, vec, oldTime,
+		otherModelPostID, "legacy-embed-v0", vec, oldTime)
+
+	deleted, err := jobs.CleanupFinished(ctx, d, now, false)
+	if err != nil {
+		t.Fatalf("CleanupFinished: %v", err)
+	}
+	if deleted != 3 {
+		t.Fatalf("CleanupFinished deleted %d jobs, want 3", deleted)
+	}
+
+	// Advance the feed ETag so RunPollTimeline re-ingests the exact same unchanged posts.
+	mu.Lock()
+	etag = `"v2"`
+	mu.Unlock()
+	if err := svc.RunPollTimeline(ctx, src.ID); err != nil {
+		t.Fatalf("re-ingest RunPollTimeline: %v", err)
+	}
+
+	rows, err := d.Query(ctx, `SELECT dedupe_key FROM jobs WHERE kind = ? ORDER BY dedupe_key`, service.JobKindSocialEmbedPost)
+	if err != nil {
+		t.Fatalf("query embed jobs: %v", err)
+	}
+	defer rows.Close()
+	var gotKeys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			t.Fatalf("scan dedupe_key: %v", err)
+		}
+		gotKeys = append(gotKeys, key)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate embed jobs: %v", err)
+	}
+
+	wantKeys := []string{
+		fmt.Sprintf("social_embed_post:%d", unembeddedPostID),
+		fmt.Sprintf("social_embed_post:%d", otherModelPostID),
+	}
+	if len(gotKeys) != len(wantKeys) {
+		t.Fatalf("embed job keys after re-ingest = %v, want %v", gotKeys, wantKeys)
+	}
+	// Sort check (order by dedupe_key already orders ascending by string).
+	gotSet := map[string]bool{}
+	for _, k := range gotKeys {
+		gotSet[k] = true
+	}
+	if gotSet[fmt.Sprintf("social_embed_post:%d", embeddedPostID)] {
+		t.Errorf("already-embedded post %d was unexpectedly re-queued: %v", embeddedPostID, gotKeys)
+	}
+	for _, want := range wantKeys {
+		if !gotSet[want] {
+			t.Errorf("missing expected embed job %s in %v", want, gotKeys)
+		}
+	}
+}

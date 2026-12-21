@@ -566,6 +566,7 @@ func TestRetentionPruneDryRunMatchesRealRunAndLeavesDBUntouched(t *testing.T) {
 	svc := service.NewRetentionService(d)
 	now := time.Now().UTC()
 	old := now.Add(-40 * 24 * time.Hour)
+	old31d := now.Add(-31 * 24 * time.Hour)
 	old8d := now.Add(-8 * 24 * time.Hour)
 	old25h := now.Add(-25 * time.Hour)
 	recent := now.Add(-24 * time.Hour)
@@ -637,7 +638,8 @@ func TestRetentionPruneDryRunMatchesRealRunAndLeavesDBUntouched(t *testing.T) {
 			kind, status, db.FormatTime(created), db.FormatTime(created))
 	}
 	doneOldJob := insertJob("done_old", "done", old8d)
-	failedOldJob := insertJob("failed_old", "failed", old8d)
+	failedOld8dJob := insertJob("failed_old_8d", "failed", old8d)
+	failedOld31dJob := insertJob("failed_old_31d", "failed", old31d)
 	pendingOldJob := insertJob("pending_old", "pending", old8d)
 	runningOldJob := insertJob("running_old", "running", old8d)
 	doneRecentJob := insertJob("done_recent", "done", recent)
@@ -758,13 +760,14 @@ func TestRetentionPruneDryRunMatchesRealRunAndLeavesDBUntouched(t *testing.T) {
 		`SELECT count(*) FROM feedback WHERE target_type = 'cluster' AND target_id = ?`, partialCluster); got != 1 {
 		t.Errorf("valid cluster feedback rows = %d, want 1", got)
 	}
-	if retentionExists(t, d, "jobs", doneOldJob) || retentionExists(t, d, "jobs", failedOldJob) {
+	if retentionExists(t, d, "jobs", doneOldJob) || retentionExists(t, d, "jobs", failedOld31dJob) {
 		t.Error("old completed job remains after real prune")
 	}
 	for name, id := range map[string]int64{
-		"pendingOldJob": pendingOldJob,
-		"runningOldJob": runningOldJob,
-		"doneRecentJob": doneRecentJob,
+		"failedOld8dJob": failedOld8dJob,
+		"pendingOldJob":  pendingOldJob,
+		"runningOldJob":  runningOldJob,
+		"doneRecentJob":  doneRecentJob,
 	} {
 		if !retentionExists(t, d, "jobs", id) {
 			t.Errorf("%s job missing, want preserved", name)
