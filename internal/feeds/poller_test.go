@@ -1478,3 +1478,166 @@ func TestExtractItemLinkedURLsFiltersSelfBareMediaAndShareIntents(t *testing.T) 
 		t.Fatalf("extractItemLinkedURLs = %v, want %v", got, want)
 	}
 }
+
+func TestPollerRSS1LegacyLinkGUIDPreservesExistingArticle(t *testing.T) {
+	d := db.NewTestDB(t)
+	ctx := context.Background()
+
+	const feedXML = `<?xml version="1.0" encoding="UTF-8"?>
+<rdf:RDF
+  xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+  xmlns="http://purl.org/rss/1.0/">
+  <channel rdf:about="https://news.example/rss1">
+    <title>RSS 1.0 Feed</title>
+    <link>https://news.example/</link>
+    <description>fixture</description>
+    <items>
+      <rdf:Seq>
+        <rdf:li rdf:resource="urn:example:article:42"/>
+      </rdf:Seq>
+    </items>
+  </channel>
+  <item rdf:about="urn:example:article:42">
+    <title>Story 42</title>
+    <link>https://news.example/story/42</link>
+    <description>Legacy RSS 1.0 story body.</description>
+  </item>
+</rdf:RDF>`
+
+	parsed, err := gofeed.NewParser().ParseString(feedXML)
+	if err != nil {
+		t.Fatalf("parse RSS 1.0 fixture: %v", err)
+	}
+	if len(parsed.Items) != 1 || parsed.Items[0].GUID != "urn:example:article:42" {
+		t.Fatalf("parsed RSS 1.0 items = %+v, want single item with GUID %q", parsed.Items, "urn:example:article:42")
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+		fmt.Fprint(w, feedXML)
+	}))
+	defer srv.Close()
+
+	var feedID int64
+	if err := d.WriteQueryRow(ctx,
+		`INSERT INTO feeds (kind, url, title) VALUES ('rss', ?, 'RSS 1.0 Feed') RETURNING id`,
+		srv.URL+"/rss1.xml",
+	).Scan(&feedID); err != nil {
+		t.Fatalf("insert feed: %v", err)
+	}
+
+	now := db.FormatTime(time.Now().UTC())
+	if _, err := d.Exec(ctx, `
+		INSERT INTO articles (feed_id, guid, url, canonical_url, linked_urls, title, content_html, content_text, published_at, fetched_at, state_updated_at, is_read, read_at, is_saved, saved_at)
+		VALUES (?, 'https://news.example/story/42', 'https://news.example/story/42', 'https://news.example/story/42', '[]', 'Story 42', '<p>Legacy RSS 1.0 story body.</p>', 'Legacy RSS 1.0 story body.', ?, ?, ?, 1, ?, 1, ?)`,
+		feedID, now, now, now, now, now,
+	); err != nil {
+		t.Fatalf("seed legacy RSS 1.0 article: %v", err)
+	}
+
+	enqueuer := &pollerTestEnqueuer{}
+	poller := NewPoller(d, srv.Client(), enqueuer, 1)
+	if err := poller.PollFeedNow(ctx, feedID); err != nil {
+		t.Fatalf("PollFeedNow: %v", err)
+	}
+
+	if got := pollerTestCountArticles(t, d, feedID); got != 1 {
+		t.Fatalf("article count after RSS 1.0 poll = %d, want 1", got)
+	}
+	if jobs := enqueuer.snapshot(); len(jobs) != 0 {
+		t.Errorf("jobs enqueued = %d, want 0", len(jobs))
+	}
+	var isRead, isSaved bool
+	var guid string
+	if err := d.QueryRow(ctx,
+		`SELECT guid, is_read, is_saved FROM articles WHERE feed_id = ?`, feedID,
+	).Scan(&guid, &isRead, &isSaved); err != nil {
+		t.Fatalf("load RSS 1.0 article: %v", err)
+	}
+	if guid != "https://news.example/story/42" {
+		t.Errorf("guid = %q, want %q", guid, "https://news.example/story/42")
+	}
+	if !isRead || !isSaved {
+		t.Errorf("is_read = %v, is_saved = %v; want both true", isRead, isSaved)
+	}
+}
+
+func TestPollerAtomNonASCIILegacyGUIDPreservesExistingArticle(t *testing.T) {
+	d := db.NewTestDB(t)
+	ctx := context.Background()
+
+	const feedXML = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Non-ASCII Atom Feed</title>
+  <id>https://news.example/feed</id>
+  <updated>2026-12-21T00:00:00Z</updated>
+  <link rel="alternate" href="https://news.example/"/>
+  <entry>
+    <id>https://news.example/café/42</id>
+    <title>Cafe 42</title>
+    <updated>2026-12-21T00:00:00Z</updated>
+    <link rel="alternate" href="https://news.example/posts/42"/>
+    <content type="html"><![CDATA[<p>Atom non-ASCII id story.</p>]]></content>
+  </entry>
+</feed>`
+
+	parser := gofeed.NewParser()
+	parser.AtomTranslator = &atomRelatedTranslator{&gofeed.DefaultAtomTranslator{}}
+	parsed, err := parser.ParseString(feedXML)
+	if err != nil {
+		t.Fatalf("parse Atom fixture: %v", err)
+	}
+	if len(parsed.Items) != 1 {
+		t.Fatalf("parsed Atom item count = %d, want 1", len(parsed.Items))
+	}
+	t.Logf("gofeed v1.7.0 parsed Atom <id> as %q", parsed.Items[0].GUID)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/atom+xml; charset=utf-8")
+		fmt.Fprint(w, feedXML)
+	}))
+	defer srv.Close()
+
+	var feedID int64
+	if err := d.WriteQueryRow(ctx,
+		`INSERT INTO feeds (kind, url, title) VALUES ('atom', ?, 'Non-ASCII Atom Feed') RETURNING id`,
+		srv.URL+"/atom.xml",
+	).Scan(&feedID); err != nil {
+		t.Fatalf("insert feed: %v", err)
+	}
+
+	now := db.FormatTime(time.Now().UTC())
+	if _, err := d.Exec(ctx, `
+		INSERT INTO articles (feed_id, guid, url, canonical_url, linked_urls, title, content_html, content_text, published_at, fetched_at, state_updated_at, is_read, read_at, is_saved, saved_at)
+		VALUES (?, 'https://news.example/caf%C3%A9/42', 'https://news.example/caf%C3%A9/42', 'https://news.example/caf%C3%A9/42', '[]', 'Cafe 42', '<p>Atom non-ASCII id story.</p>', 'Atom non-ASCII id story.', ?, ?, ?, 1, ?, 1, ?)`,
+		feedID, now, now, now, now, now,
+	); err != nil {
+		t.Fatalf("seed legacy Atom article: %v", err)
+	}
+
+	enqueuer := &pollerTestEnqueuer{}
+	poller := NewPoller(d, srv.Client(), enqueuer, 1)
+	if err := poller.PollFeedNow(ctx, feedID); err != nil {
+		t.Fatalf("PollFeedNow: %v", err)
+	}
+
+	if got := pollerTestCountArticles(t, d, feedID); got != 1 {
+		t.Fatalf("article count after Atom poll = %d, want 1", got)
+	}
+	if jobs := enqueuer.snapshot(); len(jobs) != 0 {
+		t.Errorf("jobs enqueued = %d, want 0", len(jobs))
+	}
+	var isRead, isSaved bool
+	var guid string
+	if err := d.QueryRow(ctx,
+		`SELECT guid, is_read, is_saved FROM articles WHERE feed_id = ?`, feedID,
+	).Scan(&guid, &isRead, &isSaved); err != nil {
+		t.Fatalf("load Atom article: %v", err)
+	}
+	if guid != "https://news.example/caf%C3%A9/42" {
+		t.Errorf("guid = %q, want %q", guid, "https://news.example/caf%C3%A9/42")
+	}
+	if !isRead || !isSaved {
+		t.Errorf("is_read = %v, is_saved = %v; want both true", isRead, isSaved)
+	}
+}

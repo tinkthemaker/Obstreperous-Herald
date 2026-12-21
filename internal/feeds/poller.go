@@ -363,6 +363,32 @@ func (p *Poller) insertArticle(ctx context.Context, tx db.DBTX, feedID int64, fe
 	}
 	linkedJSON := db.JSONStrings(extractItemLinkedURLs(articleURL, item, contentHTML))
 
+	if legacyGUIDs := legacyArticleGUIDs(item, guid, contentRaw); len(legacyGUIDs) > 0 {
+		var exists int
+		err := tx.QueryRow(ctx,
+			`SELECT 1 FROM articles WHERE feed_id = ? AND guid = ?`,
+			feedID, guid,
+		).Scan(&exists)
+		if errors.Is(err, db.ErrNoRows) {
+			var existingGUID string
+			err = tx.QueryRow(ctx, `
+				SELECT guid FROM articles
+				WHERE feed_id = ? AND guid IN (SELECT value FROM json_each(?))
+				ORDER BY id
+				LIMIT 1`,
+				feedID, db.JSONStrings(legacyGUIDs),
+			).Scan(&existingGUID)
+			if err == nil {
+				return pollNewArticle{}, false, p.updateExistingArticle(ctx, tx, feedID, existingGUID, title, contentHTML, contentText, linkedJSON, item.UpdatedParsed, now)
+			}
+			if !errors.Is(err, db.ErrNoRows) {
+				return pollNewArticle{}, false, fmt.Errorf("lookup legacy article %q: %w", guid, err)
+			}
+		} else if err != nil {
+			return pollNewArticle{}, false, fmt.Errorf("check article %q: %w", guid, err)
+		}
+	}
+
 	var articleID int64
 	err := tx.WriteQueryRow(ctx, `
 		INSERT INTO articles (feed_id, guid, url, canonical_url, linked_urls, title, author, content_html, content_text, published_at, fetched_at, state_updated_at)
@@ -428,6 +454,38 @@ func (p *Poller) updateExistingArticle(ctx context.Context, tx db.DBTX, feedID i
 		return fmt.Errorf("update article %q: %w", guid, err)
 	}
 	return nil
+}
+
+// legacyArticleGUIDs returns unambiguous gofeed v1.5.0 fallback keys that
+// differ from the current guid so upgraded feeds preserve existing rows
+// instead of inserting duplicates.
+func legacyArticleGUIDs(item *gofeed.Item, guid, contentRaw string) []string {
+	var candidates []string
+	add := func(candidate string) {
+		if candidate == "" || candidate == guid {
+			return
+		}
+		for _, existing := range candidates {
+			if existing == candidate {
+				return
+			}
+		}
+		candidates = append(candidates, candidate)
+	}
+
+	if item.GUID != "" && item.Link != "" && item.Link != guid {
+		add(item.Link)
+	}
+	if parsed, err := url.Parse(guid); err == nil {
+		if escaped := parsed.String(); escaped != "" && escaped != guid {
+			add(escaped)
+		}
+	}
+	if item.GUID != "" && item.Link == "" {
+		sum := sha256.Sum256([]byte(item.Title + "\x00" + item.Link + "\x00" + contentRaw))
+		add(hex.EncodeToString(sum[:]))
+	}
+	return candidates
 }
 
 // atomRelatedTranslator preserves Atom entry <link rel="related"> hrefs on Item.Links.
