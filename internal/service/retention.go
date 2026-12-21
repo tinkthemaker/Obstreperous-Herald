@@ -8,13 +8,13 @@ import (
 	"time"
 
 	"github.com/obra/edition/internal/db"
+	"github.com/obra/edition/internal/jobs"
 )
 
 const (
 	retentionBatchSize  = 1000
 	retentionDay        = 24 * time.Hour
 	coverageCacheMaxAge = 24 * time.Hour
-	completedJobMaxAge  = 7 * 24 * time.Hour
 )
 
 // RetentionService deletes old articles, social posts, and stale derived rows
@@ -433,17 +433,10 @@ func (s *RetentionService) pruneAncillary(ctx context.Context, now time.Time, re
 		res.FeedbackDeleted += int(n)
 	}
 
-	jobsResult, err := s.db.Exec(ctx, `
-		DELETE FROM jobs
-		WHERE status IN ('done', 'failed') AND max(created_at, run_after) < ?`,
-		db.FormatTime(now.Add(-completedJobMaxAge)))
-	if err != nil {
+	if n, err := jobs.CleanupFinished(ctx, s.db, now, false); err != nil {
 		return fmt.Errorf("delete old completed jobs: %w", err)
-	}
-	if n, err := jobsResult.RowsAffected(); err != nil {
-		return fmt.Errorf("count old completed jobs: %w", err)
 	} else {
-		res.JobsDeleted += int(n)
+		res.JobsDeleted += n
 	}
 	return nil
 }
@@ -630,10 +623,7 @@ func (s *RetentionService) pruneDryRun(ctx context.Context, opts PruneOptions, n
 		res.FeedbackDeleted = n
 	}
 
-	if n, err := countQuery(ctx, s.db, `
-		SELECT count(*) FROM jobs
-		WHERE status IN ('done', 'failed') AND max(created_at, run_after) < ?`,
-		db.FormatTime(now.Add(-completedJobMaxAge))); err != nil {
+	if n, err := jobs.CleanupFinished(ctx, s.db, now, true); err != nil {
 		return res, fmt.Errorf("dry run: count old completed jobs: %w", err)
 	} else {
 		res.JobsDeleted = n

@@ -416,6 +416,14 @@ func (s *FeedService) GetHealth(ctx context.Context) (*model.HealthStatus, error
 		return nil, fmt.Errorf("count pending jobs: %w", err)
 	}
 	if err := s.db.QueryRow(ctx,
+		`SELECT count(*) FROM jobs WHERE status = 'failed'`).Scan(&status.FailedJobs); err != nil {
+		return nil, fmt.Errorf("count failed jobs: %w", err)
+	}
+	if err := s.db.QueryRow(ctx,
+		`SELECT count(*) FROM jobs WHERE status = 'pending' AND run_after > ?`, db.Now()).Scan(&status.DelayedJobs); err != nil {
+		return nil, fmt.Errorf("count delayed jobs: %w", err)
+	}
+	if err := s.db.QueryRow(ctx,
 		`SELECT count(*) FROM feeds WHERE kind NOT IN ('manual', 'social') AND unsubscribed_at IS NULL`).Scan(&status.FeedCount); err != nil {
 		return nil, fmt.Errorf("count feeds: %w", err)
 	}

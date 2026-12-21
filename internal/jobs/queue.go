@@ -560,3 +560,63 @@ func countRetryable(ctx context.Context, tx db.DBTX, args []any) (map[string]int
 	}
 	return counts, nil
 }
+
+const (
+	// DoneJobMaxAge is how long finished 'done' jobs are kept before cleanup.
+	DoneJobMaxAge = 7 * 24 * time.Hour
+	// FailedJobMaxAge is how long dead-lettered 'failed' jobs are kept before cleanup.
+	FailedJobMaxAge = 30 * 24 * time.Hour
+	// jobCleanupBatchSize caps how many finished jobs one DELETE statement removes
+	// so cleaning a large backlog does not hold the single write connection long.
+	jobCleanupBatchSize = 1000
+)
+
+// CleanupFinished deletes 'done' jobs older than DoneJobMaxAge and 'failed'
+// jobs older than FailedJobMaxAge, measuring age from max(created_at, run_after).
+// When dryRun is true it only returns how many rows match.
+func CleanupFinished(ctx context.Context, d *db.DB, now time.Time, dryRun bool) (int, error) {
+	nowUTC := now.UTC()
+	doneCutoff := db.FormatTime(nowUTC.Add(-DoneJobMaxAge))
+	failedCutoff := db.FormatTime(nowUTC.Add(-FailedJobMaxAge))
+
+	if dryRun {
+		var count int
+		if err := d.QueryRow(ctx, `
+			SELECT count(*) FROM jobs
+			WHERE (status = 'done' AND max(created_at, run_after) < ?)
+			   OR (status = 'failed' AND max(created_at, run_after) < ?)`,
+			doneCutoff, failedCutoff).Scan(&count); err != nil {
+			return 0, fmt.Errorf("count finished jobs for cleanup: %w", err)
+		}
+		return count, nil
+	}
+
+	total := 0
+	for {
+		res, err := d.Exec(ctx, `
+			DELETE FROM jobs
+			WHERE id IN (
+				SELECT id FROM jobs
+				WHERE (status = 'done' AND max(created_at, run_after) < ?)
+				   OR (status = 'failed' AND max(created_at, run_after) < ?)
+				ORDER BY id
+				LIMIT ?
+			)`, doneCutoff, failedCutoff, jobCleanupBatchSize)
+		if err != nil {
+			return total, fmt.Errorf("delete finished jobs batch: %w", err)
+		}
+		deleted, err := res.RowsAffected()
+		if err != nil {
+			return total, fmt.Errorf("count deleted finished jobs: %w", err)
+		}
+		total += int(deleted)
+		if deleted < jobCleanupBatchSize {
+			return total, nil
+		}
+	}
+}
+
+// CleanupFinished deletes old finished jobs using the queue's database and clock.
+func (q *Queue) CleanupFinished(ctx context.Context, dryRun bool) (int, error) {
+	return CleanupFinished(ctx, q.db, q.now(), dryRun)
+}

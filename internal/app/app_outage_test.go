@@ -321,8 +321,14 @@ func TestRetentionKeepsNewlyFailedJobs(t *testing.T) {
 			t.Fatalf("cleanup (dryRun=%v) deleted %d just-failed jobs", dryRun, n)
 		}
 	}
-	if n := prune(time.Now().Add(8*24*time.Hour), false); n != 1 {
-		t.Fatalf("cleanup a week after the failure deleted %d jobs, want 1", n)
+	if n := prune(time.Now().Add(8*24*time.Hour), false); n != 0 {
+		t.Fatalf("cleanup 8 days after the failure deleted %d jobs, want 0", n)
+	}
+	if n := prune(time.Now().Add(jobs.FailedJobMaxAge+24*time.Hour), true); n != 1 {
+		t.Fatalf("dry-run cleanup after 30 days deleted %d jobs, want 1", n)
+	}
+	if n := prune(time.Now().Add(jobs.FailedJobMaxAge+24*time.Hour), false); n != 1 {
+		t.Fatalf("cleanup after 30 days deleted %d jobs, want 1", n)
 	}
 }
 
