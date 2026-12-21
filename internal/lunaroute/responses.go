@@ -57,7 +57,13 @@ func (c *Client) GenerateJSON(ctx context.Context, model, instructions, input st
 		}
 	}
 
-	payload := []byte(stripJSONFence(strings.TrimSpace(text.String())))
+	return c.decodeModelJSON(text.String(), out)
+}
+
+// decodeModelJSON decodes the JSON in a model's reply into out, ignoring one
+// surrounding Markdown code fence. A nil out only checks validity.
+func (c *Client) decodeModelJSON(text string, out any) error {
+	payload := []byte(stripJSONFence(strings.TrimSpace(text)))
 	if out == nil {
 		if !json.Valid(payload) {
 			return c.errorf("model response is not valid JSON")

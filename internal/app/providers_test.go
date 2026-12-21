@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -104,6 +106,49 @@ func TestNewAIClientsRoutesEachRoleToItsOwnProvider(t *testing.T) {
 		calls := c.srv.snapshot()
 		if len(calls) != 1 || calls[0] != c.want {
 			t.Errorf("%s server calls = %+v, want exactly [%+v]", c.name, calls, c.want)
+		}
+	}
+}
+
+func TestNewAIClientsUsesChatCompletionsForOpenAIRoles(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case r.URL.Path == "/v1/embeddings":
+			_, _ = io.WriteString(w, `{"data":[{"index":0,"embedding":[1]}]}`)
+		case strings.Contains(string(body), "same event?"):
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"{\"q1\":0.8}"}}]}`)
+		default:
+			_, _ = io.WriteString(w, `{"choices":[{"message":{"content":"{\"ok\":true}"}}]}`)
+		}
+	}))
+	defer srv.Close()
+	endpoint := config.AIEndpoint{Provider: config.ProviderOpenAI, BaseURL: srv.URL + "/v1"}
+
+	exerciseAIClients(t, NewAIClients(config.Config{EmbedEndpoint: endpoint, DeciderEndpoint: endpoint, LLMEndpoint: endpoint}, nil), "e", "d", "l")
+
+	if want := []string{"/v1/embeddings", "/v1/chat/completions", "/v1/chat/completions"}; !slices.Equal(paths, want) {
+		t.Fatalf("paths = %v, want %v", paths, want)
+	}
+}
+
+func TestMaxConcurrentRequestsPerProvider(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint config.AIEndpoint
+		want     int
+	}{
+		{config.AIEndpoint{Provider: config.ProviderOllama, BaseURL: "https://ollama.com/v1"}, 2},
+		{config.AIEndpoint{Provider: config.ProviderOpenAI, BaseURL: "http://localhost:1234/v1"}, 2},
+		{config.AIEndpoint{Provider: config.ProviderOpenAI, BaseURL: "https://ai.example.test/v1"}, 0},
+		{config.AIEndpoint{Provider: config.ProviderLunaRoute, BaseURL: "http://localhost:1/v1"}, 0},
+	} {
+		if got := maxConcurrentRequests(tc.endpoint); got != tc.want {
+			t.Errorf("maxConcurrentRequests(%+v) = %d, want %d", tc.endpoint, got, tc.want)
 		}
 	}
 }

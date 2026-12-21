@@ -66,6 +66,7 @@ const (
 const (
 	ProviderLunaRoute = "lunaroute"
 	ProviderOllama    = "ollama"
+	ProviderOpenAI    = "openai"
 )
 
 // OllamaEmbedPrefix namespaces embedding vectors produced through the Ollama
@@ -74,8 +75,9 @@ const (
 const OllamaEmbedPrefix = ProviderOllama + "/"
 
 // AIEndpoint is where one AI role (embeddings, decisions, or text generation)
-// sends its requests. Every provider speaks the same /embeddings, /systemone,
-// and /responses request shapes.
+// sends its requests. Every provider speaks /embeddings. LunaRoute and Ollama
+// also share the /systemone and /responses request shapes, while an openai
+// endpoint uses /chat/completions for decisions and text generation.
 type AIEndpoint struct {
 	Provider string
 	BaseURL  string
@@ -83,9 +85,9 @@ type AIEndpoint struct {
 }
 
 // Ready reports whether the role can make requests. LunaRoute needs an API
-// key; an Ollama endpoint was chosen explicitly and a local server needs none.
+// key; other endpoints were chosen explicitly and a local server needs none.
 func (e AIEndpoint) Ready() bool {
-	return e.Provider == ProviderOllama || e.APIKey != ""
+	return e.Provider == ProviderOllama || e.Provider == ProviderOpenAI || e.APIKey != ""
 }
 
 // AIEndpoints returns the embeddings, decision, and text-generation
@@ -294,6 +296,8 @@ func Load() (Config, error) {
 // existing installs behave exactly as before. Ollama roles default to a local
 // server and inherit OLLAMA_API_KEY only for https:// endpoints, and must name
 // their model explicitly because the default model names are LunaRoute's.
+// OpenAI-compatible roles must also name their base URL, and use only their own
+// key so that no other provider's key is sent to an arbitrary server.
 func loadAIEndpoint(cfg Config, role string) (AIEndpoint, error) {
 	prefix := "EDITION_" + role + "_"
 	provider := strings.ToLower(strings.TrimSpace(os.Getenv(prefix + "PROVIDER")))
@@ -333,8 +337,21 @@ func loadAIEndpoint(cfg Config, role string) (AIEndpoint, error) {
 		if endpoint.APIKey == "" && strings.EqualFold(parsed.Hostname(), "ollama.com") {
 			return AIEndpoint{}, fmt.Errorf("%sAPI_KEY or OLLAMA_API_KEY is required for %s", prefix, endpoint.BaseURL)
 		}
+	case ProviderOpenAI:
+		for _, name := range []string{"BASE_URL", "MODEL"} {
+			if strings.TrimSpace(os.Getenv(prefix+name)) == "" {
+				return AIEndpoint{}, fmt.Errorf("%s%s is required when %sPROVIDER is %q", prefix, name, prefix, provider)
+			}
+		}
+		parsed, err := url.Parse(endpoint.BaseURL)
+		if err != nil || parsed.Host == "" {
+			return AIEndpoint{}, fmt.Errorf("%sBASE_URL %q is not an absolute URL", prefix, endpoint.BaseURL)
+		}
+		if parsed.RawQuery != "" {
+			return AIEndpoint{}, fmt.Errorf("%sBASE_URL must not contain a query, because request paths are added to the end", prefix)
+		}
 	default:
-		return AIEndpoint{}, fmt.Errorf("%sPROVIDER: unknown provider %q (want %q or %q)", prefix, provider, ProviderLunaRoute, ProviderOllama)
+		return AIEndpoint{}, fmt.Errorf("%sPROVIDER: unknown provider %q (want %q, %q, or %q)", prefix, provider, ProviderLunaRoute, ProviderOllama, ProviderOpenAI)
 	}
 	return endpoint, nil
 }
