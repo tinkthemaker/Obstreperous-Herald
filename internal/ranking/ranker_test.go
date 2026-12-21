@@ -532,6 +532,68 @@ func TestRankEmbedScoreMatchesCosineReference(t *testing.T) {
 	}
 }
 
+func TestRankEmbedScoreCutoffBoundaryExactCosine(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+	t.Run("just below cutoff excluded", func(t *testing.T) {
+		target := []float32{1, 0}
+		sourceVec := []float32{1, 1.5184812}
+		if sim := db.CosineSimilarity(target, sourceVec); sim >= rankSimilarityFloor {
+			t.Fatalf("expected exact cosine < %v, got %.12f", rankSimilarityFloor, sim)
+		}
+		sources := []rankFeedbackSource{
+			{value: 1, createdAt: now, vector: sourceVec},
+		}
+		if got := rankEmbedScore(target, sources, now); got != 0 {
+			t.Errorf("rankEmbedScore = %.12f, want 0 (exact cosine below cutoff)", got)
+		}
+	})
+
+	t.Run("just above cutoff included", func(t *testing.T) {
+		target := []float32{1, 1}
+		sourceVec := []float32{0.13, -0.026763175}
+		want := db.CosineSimilarity(target, sourceVec)
+		if want < rankSimilarityFloor {
+			t.Fatalf("expected exact cosine >= %v, got %.12f", rankSimilarityFloor, want)
+		}
+		sources := []rankFeedbackSource{
+			{value: 1, createdAt: now, vector: sourceVec},
+		}
+		got := rankEmbedScore(target, sources, now)
+		if got == 0 {
+			t.Fatalf("rankEmbedScore = 0, want %.12f (exact cosine above cutoff)", want)
+		}
+		if math.Abs(got-want) > 1e-12 {
+			t.Errorf("rankEmbedScore = %.12f, want %.12f", got, want)
+		}
+	})
+}
+
+func TestRankEmbedScoreRoundedTieKeepsClosestVotes(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	target := []float32{1, 0}
+
+	// Put the 180-day-old farthest vote first so rounded float32 dot-product ties
+	// would keep it and drop a closer fresh vote.
+	sources := []rankFeedbackSource{
+		{value: -1, createdAt: now.Add(-180 * 24 * time.Hour), vector: []float32{1, 0.00023}},
+		{value: -1, createdAt: now, vector: []float32{1, 0.0001}},
+		{value: -1, createdAt: now, vector: []float32{1, 0.00018}},
+		{value: -1, createdAt: now, vector: []float32{1, 0.00021}},
+	}
+
+	want := -(db.CosineSimilarity(target, sources[1].vector) +
+		db.CosineSimilarity(target, sources[2].vector) +
+		db.CosineSimilarity(target, sources[3].vector)) / 3.0
+	got := rankEmbedScore(target, sources, now)
+	if math.Abs(got-want) > 1e-12 {
+		t.Errorf("rankEmbedScore = %.12f, want %.12f (3 closest fresh votes kept, 180d vote dropped)", got, want)
+	}
+	if ref := referenceRankEmbedScore(target, sources, now); math.Abs(got-ref) > 1e-12 {
+		t.Errorf("rankEmbedScore = %.12f, reference = %.12f", got, ref)
+	}
+}
+
 func TestRankerRecomputeRecentSkipsDegenerateVectors(t *testing.T) {
 	ctx := context.Background()
 	d := db.NewTestDB(t)

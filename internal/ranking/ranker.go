@@ -14,6 +14,7 @@ import (
 const (
 	rankRecentWindow            = 30 * 24 * time.Hour
 	rankSimilarityFloor         = 0.55
+	rankApproxMargin            = 1e-4
 	rankTopFeedbackSources      = 3
 	rankFeedbackHalfLifeDays    = 90.0
 	rankTopicWeight             = 0.55
@@ -67,9 +68,15 @@ type rankArticleState struct {
 	followedSharers   int
 }
 
+type rankVector struct {
+	raw  []float32
+	norm []float32
+}
+
 type rankFeedbackSource struct {
 	value       int16
 	createdAt   time.Time
+	raw         []float32
 	vector      []float32
 	decayWeight float64
 }
@@ -323,7 +330,7 @@ func (r *Ranker) loadTopicScores(ctx context.Context, articleIDs []int64) (map[i
 	return scores, nil
 }
 
-func (r *Ranker) loadArticleEmbeddings(ctx context.Context, articleIDs []int64) (map[int64][]float32, error) {
+func (r *Ranker) loadArticleEmbeddings(ctx context.Context, articleIDs []int64) (map[int64]rankVector, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT article_id, embedding
 		FROM article_embeddings
@@ -334,7 +341,7 @@ func (r *Ranker) loadArticleEmbeddings(ctx context.Context, articleIDs []int64) 
 	}
 	defer rows.Close()
 
-	vectors := make(map[int64][]float32, len(articleIDs))
+	vectors := make(map[int64]rankVector, len(articleIDs))
 	for rows.Next() {
 		var articleID int64
 		var blob []byte
@@ -346,7 +353,7 @@ func (r *Ranker) loadArticleEmbeddings(ctx context.Context, articleIDs []int64) 
 			return nil, fmt.Errorf("rank: decode article embedding %d: %w", articleID, err)
 		}
 		if normalized := db.NormalizeVector(vector); normalized != nil {
-			vectors[articleID] = normalized
+			vectors[articleID] = rankVector{raw: vector, norm: normalized}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -379,6 +386,7 @@ func (r *Ranker) loadFeedbackSources(ctx context.Context) ([]rankFeedbackSource,
 			rows.Close()
 			return nil, fmt.Errorf("rank: decode article feedback vector: %w", err)
 		}
+		source.raw = vector
 		source.vector = db.NormalizeVector(vector)
 		if source.vector == nil {
 			continue
@@ -413,6 +421,7 @@ func (r *Ranker) loadFeedbackSources(ctx context.Context) ([]rankFeedbackSource,
 		if err != nil {
 			return nil, fmt.Errorf("rank: decode cluster feedback vector: %w", err)
 		}
+		source.raw = vector
 		source.vector = db.NormalizeVector(vector)
 		if source.vector == nil {
 			continue
@@ -504,43 +513,54 @@ func rankEmbedScore(target []float32, sources []rankFeedbackSource, now time.Tim
 	}
 	normSources := make([]rankFeedbackSource, 0, len(sources))
 	for _, source := range sources {
-		normVec := db.NormalizeVector(source.vector)
+		raw := source.raw
+		if raw == nil {
+			raw = source.vector
+		}
+		normVec := db.NormalizeVector(raw)
 		if normVec == nil {
 			continue
 		}
 		normSources = append(normSources, rankFeedbackSource{
 			value:       source.value,
 			createdAt:   source.createdAt,
+			raw:         raw,
 			vector:      normVec,
 			decayWeight: rankFeedbackDecayWeight(source.createdAt, now),
 		})
 	}
-	return rankEmbedScoreNormalized(normTarget, normSources)
+	return rankEmbedScoreNormalized(rankVector{raw: target, norm: normTarget}, normSources)
 }
 
-func rankEmbedScoreNormalized(target []float32, sources []rankFeedbackSource) float64 {
-	if len(target) == 0 {
+func rankEmbedScoreNormalized(target rankVector, sources []rankFeedbackSource) float64 {
+	if len(target.norm) == 0 {
 		return 0
 	}
 
 	var positive, negative rankTopK
 	for _, source := range sources {
-		if len(source.vector) != len(target) {
+		if len(source.vector) != len(target.norm) {
 			continue
 		}
-		sim := db.DotProduct(target, source.vector)
+		approx := db.DotProduct(target.norm, source.vector)
+		if approx < rankSimilarityFloor-rankApproxMargin {
+			continue
+		}
+		bucket := &negative
+		if source.value > 0 {
+			bucket = &positive
+		}
+		if bucket.n == rankTopFeedbackSources && approx < bucket.items[rankTopFeedbackSources-1].sim-rankApproxMargin {
+			continue
+		}
+		sim := db.CosineSimilarity(target.raw, source.raw)
 		if sim < rankSimilarityFloor {
 			continue
 		}
-		candidate := rankCandidate{
+		bucket.add(rankCandidate{
 			sim:          sim,
 			contribution: sim * source.decayWeight,
-		}
-		if source.value > 0 {
-			positive.add(candidate)
-		} else {
-			negative.add(candidate)
-		}
+		})
 	}
 
 	return positive.mean() - negative.mean()
