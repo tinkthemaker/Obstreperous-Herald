@@ -764,3 +764,144 @@ func TestEditionGeneratorExcludesUnsubscribedFeedArticles(t *testing.T) {
 		t.Fatalf("edition prompt included unsubscribed feed article: %s", input)
 	}
 }
+
+func TestEditionCandidateRankingIncludesFollowedSharerBoost(t *testing.T) {
+	pool := db.NewTestDB(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC)
+
+	feedID := storyTestFeed(t, pool, "Alpha News", "https://alpha.example/rss")
+	topicID := editionTestTopic(t, pool, "ranking", "Ranking", "Ranking tests", "auto", "")
+
+	// Seed 10 standalone articles published slightly earlier than the unshared ones,
+	// plus 2 clusters of equal age. Followed sharers should promote boosted stories.
+	var unsharedArt, sharedArt int64
+	unsharedArt = storyTestInsertArticle(t, pool, storyTestArticleInput{
+		FeedID:      feedID,
+		Title:       "Unshared Newer Story",
+		URL:         "https://alpha.example/unshared",
+		ContentText: "No followed sharers.",
+		PublishedAt: now.Add(-1 * time.Hour),
+	})
+	sharedArt = storyTestInsertArticle(t, pool, storyTestArticleInput{
+		FeedID:      feedID,
+		Title:       "Shared Older Story",
+		URL:         "https://alpha.example/shared",
+		ContentText: "Shared by followed accounts.",
+		PublishedAt: now.Add(-2 * time.Hour),
+	})
+	editionTestTagArticle(t, pool, unsharedArt, topicID)
+	editionTestTagArticle(t, pool, sharedArt, topicID)
+
+	// Two clusters: direct attachment on older cluster, member attachment on second cluster.
+	cUnsharedArt := storyTestInsertArticle(t, pool, storyTestArticleInput{
+		FeedID:      feedID,
+		Title:       "Unshared Cluster Member",
+		URL:         "https://alpha.example/cu",
+		ContentText: "Cluster without sharers.",
+		PublishedAt: now.Add(-1 * time.Hour),
+	})
+	cDirectArt := storyTestInsertArticle(t, pool, storyTestArticleInput{
+		FeedID:      feedID,
+		Title:       "Direct Cluster Member",
+		URL:         "https://alpha.example/cd",
+		ContentText: "Cluster with direct sharer.",
+		PublishedAt: now.Add(-2 * time.Hour),
+	})
+	cMemberArt := storyTestInsertArticle(t, pool, storyTestArticleInput{
+		FeedID:      feedID,
+		Title:       "Member Cluster Article",
+		URL:         "https://alpha.example/cm",
+		ContentText: "Cluster with member sharer.",
+		PublishedAt: now.Add(-2 * time.Hour),
+	})
+	for _, id := range []int64{cUnsharedArt, cDirectArt, cMemberArt} {
+		editionTestTagArticle(t, pool, id, topicID)
+	}
+	cUnshared := storyTestInsertCluster(t, pool, "Unshared Cluster", 1, now.Add(-1*time.Hour), now.Add(-1*time.Hour))
+	cDirect := storyTestInsertCluster(t, pool, "Direct Shared Cluster", 1, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
+	cMember := storyTestInsertCluster(t, pool, "Member Shared Cluster", 1, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
+	storyTestAttachClusterArticle(t, pool, cUnshared, cUnsharedArt, 1.0)
+	storyTestAttachClusterArticle(t, pool, cDirect, cDirectArt, 1.0)
+	storyTestAttachClusterArticle(t, pool, cMember, cMemberArt, 1.0)
+
+	// Seed 2 followed non-muted accounts, 1 unfollowed account, and 1 muted account.
+	insertAccount := func(remoteID string, followed, muted int) int64 {
+		var id int64
+		if err := pool.WriteQueryRow(ctx, `
+			INSERT INTO social_accounts (platform, remote_id, handle, is_followed, muted)
+			VALUES ('bluesky', ?, ?, ?, ?) RETURNING id`,
+			remoteID, remoteID, followed, muted).Scan(&id); err != nil {
+			t.Fatalf("insert account %s: %v", remoteID, err)
+		}
+		return id
+	}
+	insertPost := func(remoteID string, authorID int64) int64 {
+		var id int64
+		if err := pool.WriteQueryRow(ctx, `
+			INSERT INTO social_posts (platform, remote_id, author_id, post_url, posted_at)
+			VALUES ('bluesky', ?, ?, ?, ?) RETURNING id`,
+			remoteID, authorID, "https://bsky.example/"+remoteID, db.FormatTime(now)).Scan(&id); err != nil {
+			t.Fatalf("insert post %s: %v", remoteID, err)
+		}
+		return id
+	}
+	f1 := insertAccount("f1", 1, 0)
+	f2 := insertAccount("f2", 1, 0)
+	unfollowed := insertAccount("u1", 0, 0)
+	muted := insertAccount("m1", 1, 1)
+
+	pF1 := insertPost("pf1", f1)
+	pF2 := insertPost("pf2", f2)
+	pU1 := insertPost("pu1", unfollowed)
+	pM1 := insertPost("pm1", muted)
+
+	// Attach both followed accounts to sharedArt, one to cDirect (cluster_id), one to cMember (via article_id).
+	// Attach unfollowed and muted accounts to unsharedArt and cUnshared; they must not boost.
+	for _, stmt := range []struct {
+		q    string
+		args []any
+	}{
+		{`INSERT INTO social_post_attachments (social_post_id, article_id, canonical_url, match_kind) VALUES (?, ?, 'https://alpha.example/shared', 'link')`, []any{pF1, sharedArt}},
+		{`INSERT INTO social_post_attachments (social_post_id, article_id, canonical_url, match_kind) VALUES (?, ?, 'https://alpha.example/shared', 'link')`, []any{pF2, sharedArt}},
+		{`INSERT INTO social_post_attachments (social_post_id, cluster_id, canonical_url, match_kind) VALUES (?, ?, '', 'semantic')`, []any{pF1, cDirect}},
+		{`INSERT INTO social_post_attachments (social_post_id, article_id, canonical_url, match_kind) VALUES (?, ?, 'https://alpha.example/cm', 'link')`, []any{pF1, cMemberArt}},
+		{`INSERT INTO social_post_attachments (social_post_id, article_id, canonical_url, match_kind) VALUES (?, ?, 'https://alpha.example/unshared', 'link')`, []any{pU1, unsharedArt}},
+		{`INSERT INTO social_post_attachments (social_post_id, article_id, canonical_url, match_kind) VALUES (?, ?, 'https://alpha.example/unshared', 'link')`, []any{pM1, unsharedArt}},
+		{`INSERT INTO social_post_attachments (social_post_id, cluster_id, canonical_url, match_kind) VALUES (?, ?, '', 'semantic')`, []any{pM1, cUnshared}},
+	} {
+		if _, err := pool.Exec(ctx, stmt.q, stmt.args...); err != nil {
+			t.Fatalf("insert attachment: %v", err)
+		}
+	}
+
+	gen := NewEditionGenerator(pool, &editionFakeGenerator{}, "test-llm", "UTC", nil)
+	stories, err := gen.loadTopicStoriesInWindow(ctx, topicID, now.Add(-48*time.Hour), now, now)
+	if err != nil {
+		t.Fatalf("loadTopicStoriesInWindow: %v", err)
+	}
+	if len(stories) != 5 {
+		t.Fatalf("got %d stories, want 5", len(stories))
+	}
+	// Shared article (2 followed sharers, 2h old) beats all 1-sharer clusters and unshared newer items.
+	if stories[0].Kind != "article" || stories[0].ID != sharedArt {
+		t.Fatalf("top story = %s:%d, want article:%d", stories[0].Kind, stories[0].ID, sharedArt)
+	}
+	// Direct and member-boosted clusters (1 followed sharer, 2h old) both beat unshared 1h-old cluster and article.
+	scoreByKey := make(map[string]float64, len(stories))
+	for _, s := range stories {
+		scoreByKey[fmt.Sprintf("%s:%d", s.Kind, s.ID)] = s.RankScore
+	}
+	if scoreByKey[fmt.Sprintf("cluster:%d", cDirect)] <= scoreByKey[fmt.Sprintf("cluster:%d", cUnshared)] {
+		t.Errorf("direct-boosted cluster score %.6f <= unshared cluster score %.6f",
+			scoreByKey[fmt.Sprintf("cluster:%d", cDirect)], scoreByKey[fmt.Sprintf("cluster:%d", cUnshared)])
+	}
+	if scoreByKey[fmt.Sprintf("cluster:%d", cMember)] <= scoreByKey[fmt.Sprintf("cluster:%d", cUnshared)] {
+		t.Errorf("member-boosted cluster score %.6f <= unshared cluster score %.6f",
+			scoreByKey[fmt.Sprintf("cluster:%d", cMember)], scoreByKey[fmt.Sprintf("cluster:%d", cUnshared)])
+	}
+	if scoreByKey[fmt.Sprintf("article:%d", sharedArt)] <= scoreByKey[fmt.Sprintf("article:%d", unsharedArt)] {
+		t.Errorf("shared article score %.6f <= unshared article score %.6f",
+			scoreByKey[fmt.Sprintf("article:%d", sharedArt)], scoreByKey[fmt.Sprintf("article:%d", unsharedArt)])
+	}
+}

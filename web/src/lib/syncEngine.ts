@@ -1,5 +1,9 @@
 import type { SyncMeta, SyncSnapshot } from '../api/types'
-import type { OfflineMutation, OfflineStore } from './offlineStore'
+import {
+  SYNC_SCHEMA_VERSION,
+  type OfflineMutation,
+  type OfflineStore,
+} from './offlineStore'
 
 export const IMAGE_CACHE_NAME = 'edition-images-v1'
 const MAX_CACHED_IMAGES = 150
@@ -284,7 +288,8 @@ export async function runSyncCycle(options: RunSyncOptions): Promise<SyncStatus>
     prevCursor !== null &&
     Number.isFinite(cursorTime) &&
     now() - cursorTime <= FULL_RESYNC_WINDOW_MS &&
-    (prevMeta?.articleCount ?? 0) > 0
+    (prevMeta?.articleCount ?? 0) > 0 &&
+    (prevMeta?.schemaVersion ?? 1) >= SYNC_SCHEMA_VERSION
 
   const useIncremental = !forceFull && cursorIsFresh
   const syncUrl =

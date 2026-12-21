@@ -129,6 +129,7 @@ export function mutationKey(input: OfflineMutationInput): string {
 
 export const OFFLINE_DB_NAME = 'edition-offline-v2'
 export const OFFLINE_DB_VERSION = 1
+export const SYNC_SCHEMA_VERSION = 2
 const MAX_CACHED_ARTICLES = 600
 const MAX_CACHED_STREAMS = 24
 export const MAX_CACHED_PREVIOUS_COVERAGE = 50
@@ -390,6 +391,9 @@ export function createMemoryOfflineStore(): OfflineStore {
         lastSyncedAt: new Date(now).toISOString(),
         articleCount: articles.size,
         clusterCount: clusters.size,
+        schemaVersion: snapshot.full
+          ? SYNC_SCHEMA_VERSION
+          : (syncMeta?.schemaVersion ?? 1),
       }
       return syncMeta
     },
@@ -802,11 +806,19 @@ export function createIndexedDBOfflineStore(): OfflineStore {
           } satisfies CachedArticleRecord)
         }
 
-        const [allClusters, allArticles, pendingMutations] = (await Promise.all([
-          requestPromise(clusterStore.getAll()),
-          requestPromise(articleStore.getAll()),
-          requestPromise(tx.objectStore('outbox').getAll()),
-        ])) as [SyncCluster[], CachedArticleRecord[], OfflineMutation[]]
+        const [allClusters, allArticles, pendingMutations, existingMetaRow] =
+          (await Promise.all([
+            requestPromise(clusterStore.getAll()),
+            requestPromise(articleStore.getAll()),
+            requestPromise(tx.objectStore('outbox').getAll()),
+            requestPromise(metaStore.get('sync_meta')),
+          ])) as [
+            SyncCluster[],
+            CachedArticleRecord[],
+            OfflineMutation[],
+            { value?: SyncMeta } | undefined,
+          ]
+        const existingMeta = existingMetaRow?.value
 
         const removed = new Set<number>()
         if (snapshot.full) {
@@ -850,6 +862,9 @@ export function createIndexedDBOfflineStore(): OfflineStore {
           lastSyncedAt: new Date(now).toISOString(),
           articleCount: retainedArticles.length - evictIDs.length,
           clusterCount: allClusters.length,
+          schemaVersion: snapshot.full
+            ? SYNC_SCHEMA_VERSION
+            : (existingMeta?.schemaVersion ?? 1),
         }
         metaStore.put({ key: 'sync_meta', value: nextMeta, updatedAt: now })
         await txDone(tx)

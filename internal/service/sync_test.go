@@ -627,3 +627,199 @@ func TestSyncSnapshotDeltaSkipsAccountRefreshAndIncludesMute(t *testing.T) {
 		t.Errorf("delta after unmute SocialLinkPlatforms = %v, want [x]", deltaUnmute.Articles[0].SocialLinkPlatforms)
 	}
 }
+
+func TestSyncSnapshotFollowedSharerCountAndDeltaPropagation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	d := db.NewTestDB(t)
+	now := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC)
+	socialSvc := service.NewSocialService(d, nil, nil, false).WithClock(func() time.Time { return now })
+	streamSvc := service.NewStreamService(d).WithSocial(socialSvc)
+
+	rssFeed := queryID(t, ctx, d, `INSERT INTO feeds (url, title) VALUES ('https://rank.example/rss', 'Rank Feed') RETURNING id`)
+	past := now.Add(-1 * time.Hour)
+
+	standalone := queryID(t, ctx, d, `
+		INSERT INTO articles (feed_id, guid, url, canonical_url, title, content_text, published_at, fetched_at, state_updated_at)
+		VALUES (?, 'rank-standalone', 'https://rank.example/standalone', 'https://rank.example/standalone', 'Standalone', 'Body', ?, ?, ?) RETURNING id`,
+		rssFeed, db.FormatTime(past), db.FormatTime(past), db.FormatTime(past))
+	member := queryID(t, ctx, d, `
+		INSERT INTO articles (feed_id, guid, url, canonical_url, title, content_text, published_at, fetched_at, state_updated_at)
+		VALUES (?, 'rank-member', 'https://rank.example/member', 'https://rank.example/member', 'Member', 'Body', ?, ?, ?) RETURNING id`,
+		rssFeed, db.FormatTime(past), db.FormatTime(past), db.FormatTime(past))
+	clusterID := queryID(t, ctx, d, `
+		INSERT INTO story_clusters (headline, first_published_at, last_published_at, article_count, distinct_feed_count, created_at, updated_at)
+		VALUES ('Rank Cluster', ?, ?, 1, 1, ?, ?) RETURNING id`,
+		db.FormatTime(past), db.FormatTime(past), db.FormatTime(past), db.FormatTime(past))
+	if _, err := d.Exec(ctx, `INSERT INTO story_cluster_articles (cluster_id, article_id, added_at) VALUES (?, ?, ?)`,
+		clusterID, member, db.FormatTime(past)); err != nil {
+		t.Fatalf("attach member: %v", err)
+	}
+
+	sourceID := queryID(t, ctx, d, `
+		INSERT INTO social_sources (platform, account_id, handle, enabled, created_at, updated_at)
+		VALUES ('bluesky', 'did:me', 'me.bsky.social', 1, ?, ?) RETURNING id`,
+		db.FormatTime(past), db.FormatTime(past))
+	acct1 := queryID(t, ctx, d, `
+		INSERT INTO social_accounts (platform, remote_id, handle, is_followed, muted, updated_at)
+		VALUES ('bluesky', 'did:1', 'one.bsky.social', 1, 0, ?) RETURNING id`, db.FormatTime(past))
+	acct2 := queryID(t, ctx, d, `
+		INSERT INTO social_accounts (platform, remote_id, handle, is_followed, muted, updated_at)
+		VALUES ('bluesky', 'did:2', 'two.bsky.social', 1, 0, ?) RETURNING id`, db.FormatTime(past))
+	if _, err := d.Exec(ctx, `INSERT INTO social_follows (source_id, account_id, synced_at) VALUES (?, ?, ?), (?, ?, ?)`,
+		sourceID, acct1, db.FormatTime(past), sourceID, acct2, db.FormatTime(past)); err != nil {
+		t.Fatalf("seed follows: %v", err)
+	}
+	acctUnfollowed := queryID(t, ctx, d, `
+		INSERT INTO social_accounts (platform, remote_id, handle, is_followed, muted, updated_at)
+		VALUES ('bluesky', 'did:u', 'unfollowed.bsky.social', 0, 0, ?) RETURNING id`, db.FormatTime(past))
+
+	p1 := queryID(t, ctx, d, `
+		INSERT INTO social_posts (platform, remote_id, author_id, post_url, ingest_origin, posted_at, fetched_at)
+		VALUES ('bluesky', 'p1', ?, 'https://bsky.example/p1', 'timeline', ?, ?) RETURNING id`,
+		acct1, db.FormatTime(past), db.FormatTime(past))
+	p2 := queryID(t, ctx, d, `
+		INSERT INTO social_posts (platform, remote_id, author_id, post_url, ingest_origin, posted_at, fetched_at)
+		VALUES ('bluesky', 'p2', ?, 'https://bsky.example/p2', 'backlink', ?, ?) RETURNING id`,
+		acct2, db.FormatTime(past), db.FormatTime(past))
+	pU := queryID(t, ctx, d, `
+		INSERT INTO social_posts (platform, remote_id, author_id, post_url, ingest_origin, posted_at, fetched_at)
+		VALUES ('bluesky', 'pu', ?, 'https://bsky.example/pu', 'backlink', ?, ?) RETURNING id`,
+		acctUnfollowed, db.FormatTime(past), db.FormatTime(past))
+
+	// Initial attachment: acct1 links standalone and member.
+	if _, err := d.Exec(ctx, `INSERT INTO social_post_attachments (social_post_id, article_id, canonical_url, match_kind, created_at) VALUES
+		(?, ?, 'https://rank.example/standalone', 'link', ?),
+		(?, ?, 'https://rank.example/member', 'link', ?),
+		(?, ?, 'https://rank.example/standalone', 'link', ?)`,
+		p1, standalone, db.FormatTime(past),
+		p1, member, db.FormatTime(past),
+		pU, standalone, db.FormatTime(past)); err != nil {
+		t.Fatalf("seed initial attachments: %v", err)
+	}
+
+	full, err := streamSvc.GetSync(ctx, nil, 100)
+	if err != nil {
+		t.Fatalf("GetSync full: %v", err)
+	}
+	artCounts := make(map[int64]int)
+	for _, a := range full.Articles {
+		artCounts[a.ID] = a.FollowedSharerCount
+	}
+	if artCounts[standalone] != 1 {
+		t.Fatalf("full standalone FollowedSharerCount = %d, want 1", artCounts[standalone])
+	}
+	if len(full.Clusters) != 1 || full.Clusters[0].FollowedSharerCount != 1 {
+		t.Fatalf("full clusters = %+v, want cluster with FollowedSharerCount=1", full.Clusters)
+	}
+
+	// 1. New backlink attachment on standalone surfaces standalone in delta sync with count=2.
+	t1 := now
+	since1 := now.Add(-10 * time.Second)
+	if _, err := d.Exec(ctx, `INSERT INTO social_post_attachments (social_post_id, article_id, canonical_url, match_kind, created_at) VALUES (?, ?, 'https://rank.example/standalone', 'link', ?)`,
+		p2, standalone, db.FormatTime(t1)); err != nil {
+		t.Fatalf("insert backlink attachment: %v", err)
+	}
+	deltaBacklink, err := streamSvc.GetSync(ctx, &since1, 100)
+	if err != nil {
+		t.Fatalf("GetSync delta backlink: %v", err)
+	}
+	if len(deltaBacklink.Articles) != 1 || deltaBacklink.Articles[0].ID != standalone || deltaBacklink.Articles[0].FollowedSharerCount != 2 {
+		t.Fatalf("delta backlink articles = %+v, want standalone (%d) with FollowedSharerCount=2", deltaBacklink.Articles, standalone)
+	}
+
+	// 2. Direct cluster attachment from acct2 surfaces clusterID in delta sync with count=2.
+	t2 := now.Add(20 * time.Second)
+	since2 := t2.Add(-1 * time.Second)
+	if _, err := d.Exec(ctx, `INSERT INTO social_post_attachments (social_post_id, cluster_id, canonical_url, match_kind, created_at) VALUES (?, ?, '', 'semantic', ?)`,
+		p2, clusterID, db.FormatTime(t2)); err != nil {
+		t.Fatalf("insert direct cluster attachment: %v", err)
+	}
+	deltaCluster, err := streamSvc.GetSync(ctx, &since2, 100)
+	if err != nil {
+		t.Fatalf("GetSync delta direct cluster: %v", err)
+	}
+	if len(deltaCluster.Clusters) != 1 || deltaCluster.Clusters[0].ID != clusterID || deltaCluster.Clusters[0].FollowedSharerCount != 2 {
+		t.Fatalf("delta direct cluster = %+v, want cluster %d with FollowedSharerCount=2", deltaCluster.Clusters, clusterID)
+	}
+
+	// 3. Muting acct2 (which has a backlink on standalone and a direct semantic cluster attachment) updates both.
+	t3 := now.Add(40 * time.Second)
+	since3 := t3.Add(-1 * time.Second)
+	socialSvc.WithClock(func() time.Time { return t3 })
+	if _, err := socialSvc.SetAccountMuted(ctx, acct2, true); err != nil {
+		t.Fatalf("SetAccountMuted(acct2, true): %v", err)
+	}
+	deltaMute, err := streamSvc.GetSync(ctx, &since3, 100)
+	if err != nil {
+		t.Fatalf("GetSync delta mute: %v", err)
+	}
+	var gotStandaloneMute, gotClusterMute bool
+	for _, a := range deltaMute.Articles {
+		if a.ID == standalone {
+			gotStandaloneMute = true
+			if a.FollowedSharerCount != 1 {
+				t.Errorf("after mute standalone FollowedSharerCount = %d, want 1", a.FollowedSharerCount)
+			}
+		}
+	}
+	for _, c := range deltaMute.Clusters {
+		if c.ID == clusterID {
+			gotClusterMute = true
+			if c.FollowedSharerCount != 1 {
+				t.Errorf("after mute cluster FollowedSharerCount = %d, want 1", c.FollowedSharerCount)
+			}
+		}
+	}
+	if !gotStandaloneMute || !gotClusterMute {
+		t.Fatalf("delta mute missing targets: standalone=%v cluster=%v", gotStandaloneMute, gotClusterMute)
+	}
+
+	// 4. Disabling the source flips is_followed=0 via recomputeFollowedTx and triggers delta sync on articles and direct clusters.
+	t4 := now.Add(60 * time.Second)
+	since4 := t4.Add(-1 * time.Second)
+	socialSvc.WithClock(func() time.Time { return t4 })
+	falseVal := false
+	if _, err := socialSvc.UpdateSource(ctx, sourceID, service.SocialSourcePatch{Enabled: &falseVal}); err != nil {
+		t.Fatalf("UpdateSource disable: %v", err)
+	}
+	deltaUnfollow, err := streamSvc.GetSync(ctx, &since4, 100)
+	if err != nil {
+		t.Fatalf("GetSync delta unfollow: %v", err)
+	}
+	var gotStandaloneUnfollow, gotClusterUnfollow bool
+	for _, a := range deltaUnfollow.Articles {
+		if a.ID == standalone {
+			gotStandaloneUnfollow = true
+			if a.FollowedSharerCount != 0 {
+				t.Errorf("after unfollow standalone FollowedSharerCount = %d, want 0", a.FollowedSharerCount)
+			}
+		}
+	}
+	for _, c := range deltaUnfollow.Clusters {
+		if c.ID == clusterID {
+			gotClusterUnfollow = true
+			if c.FollowedSharerCount != 0 {
+				t.Errorf("after unfollow cluster FollowedSharerCount = %d, want 0", c.FollowedSharerCount)
+			}
+		}
+	}
+	if !gotStandaloneUnfollow || !gotClusterUnfollow {
+		t.Fatalf("delta unfollow missing targets: standalone=%v cluster=%v", gotStandaloneUnfollow, gotClusterUnfollow)
+	}
+
+	// 5. Routine account updated_at refresh without flipping follow/mute stays a no-op in delta sync.
+	t5 := now.Add(80 * time.Second)
+	since5 := t5.Add(-1 * time.Second)
+	if _, err := d.Exec(ctx, `UPDATE social_accounts SET updated_at = ? WHERE id = ?`, db.FormatTime(t5), acct1); err != nil {
+		t.Fatalf("bump account updated_at: %v", err)
+	}
+	deltaNoop, err := streamSvc.GetSync(ctx, &since5, 100)
+	if err != nil {
+		t.Fatalf("GetSync delta noop: %v", err)
+	}
+	if len(deltaNoop.Articles) != 0 || len(deltaNoop.Clusters) != 0 {
+		t.Fatalf("delta noop returned articles=%d clusters=%d, want 0 and 0", len(deltaNoop.Articles), len(deltaNoop.Clusters))
+	}
+}

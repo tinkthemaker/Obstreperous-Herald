@@ -154,7 +154,9 @@ func (s *StreamService) loadSyncActiveClusterIDs(ctx context.Context) ([]int64, 
 }
 
 // loadSyncChangedClusterIDs filters activeIDs down to clusters whose own row,
-// feedback, or member article state/topics changed at or after since.
+// feedback, direct or member social attachments, or member article state/topics
+// changed at or after since. Social attachment detection keys off
+// spa.created_at; re-keying an existing post's author_id is not expected.
 func (s *StreamService) loadSyncChangedClusterIDs(ctx context.Context, since time.Time, activeIDs []int64) ([]int64, error) {
 	if len(activeIDs) == 0 {
 		return []int64{}, nil
@@ -168,6 +170,12 @@ func (s *StreamService) loadSyncChangedClusterIDs(ctx context.Context, since tim
 		  AND (
 				sc.updated_at >= ?
 				OR COALESCE(fb.updated_at >= ?, false)
+				OR EXISTS (
+					SELECT 1
+					FROM social_post_attachments spa
+					WHERE spa.cluster_id = sc.id
+					  AND spa.created_at >= ?
+				)
 				OR EXISTS (
 					SELECT 1
 					FROM story_cluster_articles sca
@@ -185,12 +193,16 @@ func (s *StreamService) loadSyncChangedClusterIDs(ctx context.Context, since tim
 								SELECT 1 FROM article_topics at
 								WHERE at.article_id = a.id AND at.assigned_at >= ?
 							)
+							OR EXISTS (
+								SELECT 1 FROM social_post_attachments spa
+								WHERE spa.article_id = a.id AND spa.created_at >= ?
+							)
 					  )
 				)
 		  )
 		ORDER BY sc.last_published_at DESC, sc.id DESC`,
 		db.JSONInt64s(activeIDs),
-		sinceText, sinceText, sinceText, sinceText, sinceText, sinceText, sinceText, sinceText)
+		sinceText, sinceText, sinceText, sinceText, sinceText, sinceText, sinceText, sinceText, sinceText, sinceText)
 	if err != nil {
 		return nil, fmt.Errorf("sync changed clusters: %w", err)
 	}
@@ -300,6 +312,10 @@ func (s *StreamService) loadSyncClusters(ctx context.Context, clusterIDs []int64
 	if err != nil {
 		return nil, nil, err
 	}
+	followedByCluster, err := s.loadSyncClusterFollowedSharerCounts(ctx, clusterIDs)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	result := make([]model.SyncCluster, 0, len(ordered))
 	for _, rc := range ordered {
@@ -353,9 +369,10 @@ func (s *StreamService) loadSyncClusters(ctx context.Context, clusterIDs []int64
 			IsDimmed:          rc.feedbackValue == -1 || anyDimmed,
 			AffinityScore:     affinity,
 			FeedbackValue:     rc.feedbackValue,
-			DistinctFeedCount: len(feedIDs),
-			ArticleCount:      len(members),
-			Topics:            sortedTopicBadges(topicByID),
+			DistinctFeedCount:   len(feedIDs),
+			ArticleCount:        len(members),
+			FollowedSharerCount: followedByCluster[rc.id],
+			Topics:              sortedTopicBadges(topicByID),
 			ArticleIDs:        articleIDs,
 		})
 	}
@@ -422,10 +439,7 @@ func (s *StreamService) loadDeltaSyncArticleIDs(ctx context.Context, since time.
 			   OR EXISTS (
 					SELECT 1
 					FROM social_post_attachments spa
-					JOIN social_posts sp ON sp.id = spa.social_post_id
 					WHERE spa.article_id = a.id
-					  AND spa.match_kind IN ('link', 'quote_link')
-					  AND sp.ingest_origin != 'backlink'
 					  AND spa.created_at >= ?
 			   )
 			ORDER BY a.published_at DESC, a.id DESC
@@ -491,8 +505,13 @@ func (s *StreamService) loadFullArticlesByIDs(ctx context.Context, ids []int64) 
 	if err != nil {
 		return nil, err
 	}
+	followedByArticle, err := s.loadSyncArticleFollowedSharerCounts(ctx, loadedIDs)
+	if err != nil {
+		return nil, err
+	}
 	for i := range articles {
 		articles[i].Topics = topicsByArticle[articles[i].ID]
+		articles[i].FollowedSharerCount = followedByArticle[articles[i].ID]
 		if articles[i].FeedKind != "manual" {
 			articles[i].SocialLinkPlatforms = platformsByArticle[articles[i].ID]
 		}
@@ -505,6 +524,64 @@ func (s *StreamService) loadFullArticlesByIDs(ctx context.Context, ids []int64) 
 		return articles[i].ID > articles[j].ID
 	})
 	return articles, nil
+}
+
+func (s *StreamService) loadSyncClusterFollowedSharerCounts(ctx context.Context, clusterIDs []int64) (map[int64]int, error) {
+	counts := make(map[int64]int, len(clusterIDs))
+	if len(clusterIDs) == 0 {
+		return counts, nil
+	}
+	cJSON := db.JSONInt64s(clusterIDs)
+	rows, err := s.db.Query(ctx, `
+		SELECT COALESCE(spa.cluster_id, sca.cluster_id), COUNT(DISTINCT sp.author_id)
+		FROM social_post_attachments spa
+		JOIN social_posts sp ON sp.id = spa.social_post_id
+		JOIN social_accounts sa ON sa.id = sp.author_id
+		LEFT JOIN story_cluster_articles sca ON sca.article_id = spa.article_id
+		WHERE sa.is_followed = 1 AND sa.muted = 0
+		  AND (spa.cluster_id IN (SELECT value FROM json_each(?)) OR sca.cluster_id IN (SELECT value FROM json_each(?)))
+		GROUP BY 1`, cJSON, cJSON)
+	if err != nil {
+		return nil, fmt.Errorf("query sync cluster followed sharer counts: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var clusterID int64
+		var count int
+		if err := rows.Scan(&clusterID, &count); err != nil {
+			return nil, fmt.Errorf("scan sync cluster followed sharer count: %w", err)
+		}
+		counts[clusterID] = count
+	}
+	return counts, rows.Err()
+}
+
+func (s *StreamService) loadSyncArticleFollowedSharerCounts(ctx context.Context, articleIDs []int64) (map[int64]int, error) {
+	counts := make(map[int64]int, len(articleIDs))
+	if len(articleIDs) == 0 {
+		return counts, nil
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT spa.article_id, COUNT(DISTINCT sp.author_id)
+		FROM social_post_attachments spa
+		JOIN social_posts sp ON sp.id = spa.social_post_id
+		JOIN social_accounts sa ON sa.id = sp.author_id
+		WHERE sa.is_followed = 1 AND sa.muted = 0
+		  AND spa.article_id IN (SELECT value FROM json_each(?))
+		GROUP BY 1`, db.JSONInt64s(articleIDs))
+	if err != nil {
+		return nil, fmt.Errorf("query sync article followed sharer counts: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var articleID int64
+		var count int
+		if err := rows.Scan(&articleID, &count); err != nil {
+			return nil, fmt.Errorf("scan sync article followed sharer count: %w", err)
+		}
+		counts[articleID] = count
+	}
+	return counts, rows.Err()
 }
 
 func (s *StreamService) loadArticleSocialLinkPlatforms(ctx context.Context, articleIDs []int64) (map[int64][]string, error) {

@@ -1,0 +1,98 @@
+[
+  {
+    "name": "neutral_fresh_single_feed_no_sharers",
+    "affinity": 0,
+    "age_hours": 0,
+    "distinct_feed_count": 1,
+    "followed_sharer_count": 0,
+    "expected": 1.0
+  },
+  {
+    "name": "affinity_below_min_clamped",
+    "affinity": -2.5,
+    "age_hours": 0,
+    "distinct_feed_count": 1,
+    "followed_sharer_count": 0,
+    "expected": -1.0
+  },
+  {
+    "name": "affinity_above_max_clamped",
+    "affinity": 1.8,
+    "age_hours": 0,
+    "distinct_feed_count": 1,
+    "followed_sharer_count": 0,
+    "expected": 3.0
+  },
+  {
+    "name": "affinity_boundary_neg_one_with_age_and_feeds",
+    "affinity": -1,
+    "age_hours": 36,
+    "distinct_feed_count": 5,
+    "followed_sharer_count": 1,
+    "expected": -0.8955304943366362
+  },
+  {
+    "name": "affinity_boundary_one_with_age_and_sharers",
+    "affinity": 1,
+    "age_hours": 18,
+    "distinct_feed_count": 3,
+    "followed_sharer_count": 10,
+    "expected": 3.590518778946064
+  },
+  {
+    "name": "affinity_half_positive_decayed",
+    "affinity": 0.5,
+    "age_hours": 72,
+    "distinct_feed_count": 2,
+    "followed_sharer_count": 3,
+    "expected": 1.7245103867125664
+  },
+  {
+    "name": "future_date_negative_age_clamped",
+    "affinity": 0.25,
+    "age_hours": -12,
+    "distinct_feed_count": 1,
+    "followed_sharer_count": 0,
+    "expected": 1.5
+  },
+  {
+    "name": "zero_feeds_clamped_to_one",
+    "affinity": 0,
+    "age_hours": 36,
+    "distinct_feed_count": 0,
+    "followed_sharer_count": 0,
+    "expected": 0.36787944117144233
+  },
+  {
+    "name": "negative_feeds_clamped_to_one",
+    "affinity": 0.5,
+    "age_hours": 0,
+    "distinct_feed_count": -1,
+    "followed_sharer_count": 0,
+    "expected": 2.0
+  },
+  {
+    "name": "negative_sharers_clamped_to_zero",
+    "affinity": 0,
+    "age_hours": 0,
+    "distinct_feed_count": 1,
+    "followed_sharer_count": -2,
+    "expected": 1.0
+  },
+  {
+    "name": "one_followed_sharer",
+    "affinity": 0,
+    "age_hours": 0,
+    "distinct_feed_count": 1,
+    "followed_sharer_count": 1,
+    "expected": 1.1732867951399863
+  },
+  {
+    "name": "ten_followed_sharers_five_feeds",
+    "affinity": -0.25,
+    "age_hours": 12,
+    "distinct_feed_count": 5,
+    "followed_sharer_count": 10,
+    "expected": 1.3793083981253171
+  }
+]

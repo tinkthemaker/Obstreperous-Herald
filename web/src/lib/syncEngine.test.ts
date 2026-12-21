@@ -139,6 +139,61 @@ describe('runSyncCycle', () => {
     expect(calls).toEqual(['/api/sync'])
   })
 
+  it('triggers a full resync for an unversioned fresh cursor, writes schemaVersion 2, then resumes deltas', async () => {
+    const store = createMemoryOfflineStore()
+    vi.spyOn(store, 'loadSyncMeta').mockResolvedValueOnce({
+      cursor: '2026-11-28T11:55:00Z',
+      lastSyncedAt: '2026-11-28T11:55:01Z',
+      articleCount: 2,
+      clusterCount: 1,
+    })
+
+    const calls: string[] = []
+    const fetchFn: SyncFetchFn = async (input) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      calls.push(url)
+      if (calls.length === 1) {
+        return jsonResponse({
+          server_time: '2026-11-28T12:00:00Z',
+          full: true,
+          sidebar: makeSidebar(2),
+          clusters: [makeCluster(10, [101])],
+          articles: [makeArticle(101, { followed_sharer_count: 3 })],
+          active_cluster_ids: [10],
+        } satisfies SyncSnapshot)
+      }
+      return jsonResponse({
+        server_time: '2026-11-28T12:05:00Z',
+        full: false,
+        sidebar: makeSidebar(2),
+        clusters: [],
+        articles: [],
+        active_cluster_ids: [10],
+      } satisfies SyncSnapshot)
+    }
+
+    const first = await runSyncCycle({ store, fetchFn, now: () => Date.parse('2026-11-28T12:00:01Z') })
+    expect(calls[0]).toBe('/api/sync')
+    expect(first.syncMeta?.schemaVersion).toBe(2)
+
+    const second = await runSyncCycle({ store, fetchFn, now: () => Date.parse('2026-11-28T12:05:01Z') })
+    expect(calls[1]).toBe('/api/sync?since=2026-11-28T12%3A00%3A00Z')
+    expect(second.syncMeta?.schemaVersion).toBe(2)
+  })
+
+  it('keeps schemaVersion at 1 when a delta snapshot is applied to an unversioned cache', async () => {
+    const store = createMemoryOfflineStore()
+    const meta = await store.applySyncSnapshot({
+      server_time: '2026-11-28T12:00:00Z',
+      full: false,
+      sidebar: makeSidebar(1),
+      clusters: [],
+      articles: [makeArticle(1)],
+      active_cluster_ids: [],
+    })
+    expect(meta.schemaVersion).toBe(1)
+  })
+
   it('flushes all outbox kinds including mark_all_read and drops 404s while keeping newer concurrent edits', async () => {
     const store = createMemoryOfflineStore()
     await store.enqueueMutation({ kind: 'article_read', articleId: 10, isRead: true })

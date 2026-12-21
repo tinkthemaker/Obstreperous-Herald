@@ -44,16 +44,13 @@ func NewRanker(d *db.DB, embedModel string, dimThreshold float64) *Ranker {
 // published dates produce a negative age, which clamps to zero so recency
 // credit never exceeds 1.0.
 func (r *Ranker) ComputeRankScore(affinity float64, ageHours float64, distinctFeedCount int) float64 {
-	return r.ComputeRankScoreWithSocial(affinity, ageHours, distinctFeedCount, 0)
+	return RankScore(affinity, ageHours, distinctFeedCount, 0)
 }
 
 // ComputeRankScoreWithSocial extends ComputeRankScore with a bounded logarithmic
 // boost from distinct followed social sharers.
 func (r *Ranker) ComputeRankScoreWithSocial(affinity float64, ageHours float64, distinctFeedCount int, followedSharerCount int) float64 {
-	return 2.0*affinity +
-		math.Exp(-math.Max(ageHours, 0)/rankAgeHalfLifeHours) +
-		rankFeedCorroborationCoef*math.Log(math.Max(float64(distinctFeedCount), 1)) +
-		rankSocialCorroborationCoef*math.Log1p(float64(max(followedSharerCount, 0)))
+	return RankScore(affinity, ageHours, distinctFeedCount, followedSharerCount)
 }
 
 // rankArticleState is one unread article in the recompute window. FeedID,

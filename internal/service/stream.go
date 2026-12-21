@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,6 +14,7 @@ import (
 	"github.com/obra/edition/internal/db"
 	"github.com/obra/edition/internal/feeds"
 	"github.com/obra/edition/internal/model"
+	"github.com/obra/edition/internal/ranking"
 )
 
 // StreamService reads the sidebar, cursor-paginated reading streams, and
@@ -539,24 +539,11 @@ func streamCandidateLimit(offset, limit int) int {
 	return rows
 }
 
-// rankScore clamps affinity to [-1, 1] and combines it with recency and feed
-// diversity. Articles always pass distinctFeedCount 1.
+// rankScore clamps affinity to [-1, 1] and combines it with recency, feed
+// diversity, and followed social sharers. Articles always pass
+// distinctFeedCount 1.
 func rankScore(affinity float32, publishedAt time.Time, distinctFeedCount, followedSharers int, now time.Time) float64 {
-	clamped := float64(affinity)
-	if clamped > 1 {
-		clamped = 1
-	} else if clamped < -1 {
-		clamped = -1
-	}
-	ageHours := now.Sub(publishedAt).Hours()
-	if ageHours < 0 {
-		ageHours = 0
-	}
-	feeds := distinctFeedCount
-	if feeds < 1 {
-		feeds = 1
-	}
-	return 2.0*clamped + math.Exp(-ageHours/36.0) + 0.35*math.Log(float64(feeds)) + 0.25*math.Log1p(float64(max(followedSharers, 0)))
+	return ranking.RankScoreAt(float64(affinity), publishedAt, distinctFeedCount, followedSharers, now)
 }
 
 func (s *StreamService) scoreStreamEntries(ctx context.Context, entries []streamEntry) error {

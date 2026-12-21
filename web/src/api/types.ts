@@ -39,6 +39,7 @@ export interface Article {
   is_dimmed: boolean
   affinity_score: number
   feedback_value: -1 | 0 | 1
+  followed_sharer_count?: number
   topics: TopicBadge[]
   social_link_platforms?: string[]
 }
@@ -354,6 +355,7 @@ export interface SyncCluster {
   feedback_value: -1 | 0 | 1
   distinct_feed_count: number
   article_count: number
+  followed_sharer_count?: number
   topics?: TopicBadge[]
   article_ids: number[]
 }
@@ -373,6 +375,7 @@ export interface SyncMeta {
   lastSyncedAt: string | null
   articleCount: number
   clusterCount: number
+  schemaVersion?: number
 }
 
 export interface PromptSetting {

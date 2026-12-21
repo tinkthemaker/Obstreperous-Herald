@@ -75,6 +75,7 @@ type Article struct {
 	AffinityScore       float32         `json:"affinity_score"`
 	IsDimmed            bool            `json:"is_dimmed"`
 	FeedbackValue       int16           `json:"feedback_value"`
+	FollowedSharerCount int             `json:"followed_sharer_count,omitempty"`
 	SocialLinkPlatforms []string        `json:"social_link_platforms,omitempty"`
 }
 
@@ -407,9 +408,10 @@ type SyncCluster struct {
 	IsSaved           bool         `json:"is_saved"`
 	IsDimmed          bool         `json:"is_dimmed"`
 	AffinityScore     float32      `json:"affinity_score"`
-	FeedbackValue     int16        `json:"feedback_value"`
-	DistinctFeedCount int          `json:"distinct_feed_count"`
-	ArticleCount      int          `json:"article_count"`
+	FeedbackValue       int16        `json:"feedback_value"`
+	DistinctFeedCount   int          `json:"distinct_feed_count"`
+	ArticleCount        int          `json:"article_count"`
+	FollowedSharerCount int          `json:"followed_sharer_count,omitempty"`
 	Topics            []TopicBadge `json:"topics,omitempty"`
 	ArticleIDs        []int64      `json:"article_ids"`
 }

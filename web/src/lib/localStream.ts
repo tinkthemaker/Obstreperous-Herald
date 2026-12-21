@@ -33,7 +33,7 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 /**
- * Mirrors Go StreamService.rankScore so local offline ranking matches online
+ * Mirrors Go ranking.RankScore so local offline ranking matches online
  * ranking across every scope.
  */
 export function computeRankScore(
@@ -41,6 +41,7 @@ export function computeRankScore(
   publishedAt: string,
   distinctFeedCount: number,
   nowMs: number = Date.now(),
+  followedSharerCount: number = 0,
 ): number {
   const clamped = clamp(affinity, -1, 1)
   const publishedMs = Date.parse(publishedAt)
@@ -48,7 +49,13 @@ export function computeRankScore(
     ? 0
     : Math.max(0, (nowMs - publishedMs) / 3_600_000)
   const feeds = Math.max(1, distinctFeedCount)
-  return 2.0 * clamped + Math.exp(-ageHours / 36.0) + 0.35 * Math.log(feeds)
+  const sharers = Math.max(0, followedSharerCount)
+  return (
+    2.0 * clamped +
+    Math.exp(-ageHours / 36.0) +
+    0.35 * Math.log(feeds) +
+    0.25 * Math.log1p(sharers)
+  )
 }
 
 function matchesSearchText(haystack: string, terms: string[]): boolean {
@@ -382,6 +389,7 @@ export function articleToStreamItem(article: Article, nowMs: number): StreamItem
       article.published_at,
       1,
       nowMs,
+      article.followed_sharer_count ?? 0,
     ),
     feedback_value: article.feedback_value,
     distinct_feed_count: 1,
@@ -454,6 +462,7 @@ export function queryLocalStream(
           cluster.published_at,
           cluster.distinct_feed_count,
           nowMs,
+          cluster.followed_sharer_count ?? 0,
         ),
         feedback_value: cluster.feedback_value,
         distinct_feed_count: cluster.distinct_feed_count,
