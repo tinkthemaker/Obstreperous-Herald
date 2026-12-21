@@ -544,15 +544,19 @@ func TestRecoverStaleRunningResetsStrandedJobs(t *testing.T) {
 
 	var (
 		status   string
+		attempts int
 		runnable bool
 	)
 	if err := d.QueryRow(ctx, `
-		SELECT status, run_after <= ? FROM jobs WHERE dedupe_key = 'recover-stranded'`, db.Now(),
-	).Scan(&status, &runnable); err != nil {
+		SELECT status, attempts, run_after <= ? FROM jobs WHERE dedupe_key = 'recover-stranded'`, db.Now(),
+	).Scan(&status, &attempts, &runnable); err != nil {
 		t.Fatalf("read recovered job: %v", err)
 	}
 	if status != "pending" {
 		t.Errorf("recovered job status = %q, want pending", status)
+	}
+	if attempts != 1 {
+		t.Errorf("recovered job attempts = %d, want 1", attempts)
 	}
 	if !runnable {
 		t.Error("recovered job run_after is in the future, want it runnable now")
@@ -565,6 +569,302 @@ func TestRecoverStaleRunningResetsStrandedJobs(t *testing.T) {
 		if status != want {
 			t.Errorf("%s job status = %q, want %q", key, status, want)
 		}
+	}
+}
+
+// TestRecoverStaleRunningDeadLettersAtMaxAttempts proves repeated crashes that
+// recover() cannot catch (such as OOM or SIGKILL) still count toward the retry
+// limit and dead-letter a job at attempt 5.
+func TestRecoverStaleRunningDeadLettersAtMaxAttempts(t *testing.T) {
+	d := db.NewTestDB(t)
+	q := NewQueue(d)
+	ctx := testContext(t)
+
+	for _, key := range []string{"recover-retry", "recover-dead-empty", "recover-dead-existing"} {
+		mustEnqueue(t, q, ctx, KindHydrate, key, queueTestPayload{Label: key})
+	}
+	if _, err := d.Exec(ctx, `
+		UPDATE jobs SET status = 'running', attempts = 3, last_error = NULL
+		WHERE dedupe_key = 'recover-retry'`); err != nil {
+		t.Fatalf("seed retry job: %v", err)
+	}
+	if _, err := d.Exec(ctx, `
+		UPDATE jobs SET status = 'running', attempts = 4, last_error = ''
+		WHERE dedupe_key = 'recover-dead-empty'`); err != nil {
+		t.Fatalf("seed dead-letter empty error job: %v", err)
+	}
+	if _, err := d.Exec(ctx, `
+		UPDATE jobs SET status = 'running', attempts = 4, last_error = 'prior crash detail'
+		WHERE dedupe_key = 'recover-dead-existing'`); err != nil {
+		t.Fatalf("seed dead-letter existing error job: %v", err)
+	}
+
+	recovered, err := q.RecoverStaleRunning(ctx)
+	if err != nil {
+		t.Fatalf("RecoverStaleRunning: %v", err)
+	}
+	if recovered != 3 {
+		t.Fatalf("RecoverStaleRunning = %d, want 3", recovered)
+	}
+
+	cases := []struct {
+		key          string
+		wantStatus   string
+		wantAttempts int
+		wantError    string
+	}{
+		{key: "recover-retry", wantStatus: "pending", wantAttempts: 4, wantError: ""},
+		{key: "recover-dead-empty", wantStatus: "failed", wantAttempts: 5, wantError: "job interrupted while running"},
+		{key: "recover-dead-existing", wantStatus: "failed", wantAttempts: 5, wantError: "prior crash detail"},
+	}
+	for _, tc := range cases {
+		var (
+			status    string
+			attempts  int
+			lastError string
+		)
+		if err := d.QueryRow(ctx, `
+			SELECT status, attempts, COALESCE(last_error, '') FROM jobs WHERE dedupe_key = ?`, tc.key,
+		).Scan(&status, &attempts, &lastError); err != nil {
+			t.Fatalf("read %s: %v", tc.key, err)
+		}
+		if status != tc.wantStatus || attempts != tc.wantAttempts || lastError != tc.wantError {
+			t.Errorf("%s = (status=%q, attempts=%d, last_error=%q), want (%q, %d, %q)",
+				tc.key, status, attempts, lastError, tc.wantStatus, tc.wantAttempts, tc.wantError)
+		}
+	}
+}
+
+// TestRecoverStaleRunningStaggersBatchToIsolateCrashLoop proves that when
+// multiple jobs are stranded in 'running', staggering their run_after isolates
+// a crash-looping lower-ID job so it dead-letters without exhausting healthy
+// siblings' attempts.
+func TestRecoverStaleRunningStaggersBatchToIsolateCrashLoop(t *testing.T) {
+	d := db.NewTestDB(t)
+	q := NewQueue(d)
+	ctx := testContext(t)
+
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	q.now = func() time.Time { return now }
+
+	mustEnqueue(t, q, ctx, KindHydrate, "crash-fatal", queueTestPayload{Label: "fatal"})
+	mustEnqueue(t, q, ctx, KindHydrate, "crash-healthy", queueTestPayload{Label: "healthy"})
+
+	if _, err := d.Exec(ctx, `UPDATE jobs SET status = 'running'`); err != nil {
+		t.Fatalf("seed running jobs: %v", err)
+	}
+
+	var fatalID, healthyID int64
+	if err := d.QueryRow(ctx, `SELECT id FROM jobs WHERE dedupe_key = 'crash-fatal'`).Scan(&fatalID); err != nil {
+		t.Fatalf("read fatal id: %v", err)
+	}
+	if err := d.QueryRow(ctx, `SELECT id FROM jobs WHERE dedupe_key = 'crash-healthy'`).Scan(&healthyID); err != nil {
+		t.Fatalf("read healthy id: %v", err)
+	}
+	if fatalID >= healthyID {
+		t.Fatalf("expected fatalID (%d) < healthyID (%d)", fatalID, healthyID)
+	}
+
+	// Simulate 5 crashes of the fatal job, advancing 5s per restart (within the
+	// 30s stagger window separating the healthy sibling).
+	for crash := 1; crash <= maxAttempts; crash++ {
+		if crash > 1 {
+			now = now.Add(5 * time.Second)
+		}
+		recovered, err := q.RecoverStaleRunning(ctx)
+		if err != nil {
+			t.Fatalf("crash %d RecoverStaleRunning: %v", crash, err)
+		}
+		wantRecovered := int64(1)
+		if crash == 1 {
+			wantRecovered = 2
+		}
+		if recovered != wantRecovered {
+			t.Fatalf("crash %d RecoverStaleRunning = %d, want %d", crash, recovered, wantRecovered)
+		}
+
+		if crash < maxAttempts {
+			job, ok, err := q.claim(ctx)
+			if err != nil {
+				t.Fatalf("crash %d claim: %v", crash, err)
+			}
+			if !ok {
+				t.Fatalf("crash %d claim = false, want fatal job claimed", crash)
+			}
+			if job.id != fatalID {
+				t.Fatalf("crash %d claimed job %d, want fatal job %d", crash, job.id, fatalID)
+			}
+		}
+	}
+
+	var (
+		fatalStatus     string
+		fatalAttempts   int
+		fatalLastError  string
+		healthyStatus   string
+		healthyAttempts int
+	)
+	if err := d.QueryRow(ctx, `
+		SELECT status, attempts, COALESCE(last_error, '') FROM jobs WHERE id = ?`, fatalID,
+	).Scan(&fatalStatus, &fatalAttempts, &fatalLastError); err != nil {
+		t.Fatalf("read fatal job: %v", err)
+	}
+	if fatalStatus != "failed" || fatalAttempts != maxAttempts || fatalLastError != "job interrupted while running" {
+		t.Fatalf("fatal job = (status=%q, attempts=%d, last_error=%q), want (\"failed\", %d, \"job interrupted while running\")",
+			fatalStatus, fatalAttempts, fatalLastError, maxAttempts)
+	}
+
+	if err := d.QueryRow(ctx, `
+		SELECT status, attempts FROM jobs WHERE id = ?`, healthyID,
+	).Scan(&healthyStatus, &healthyAttempts); err != nil {
+		t.Fatalf("read healthy job: %v", err)
+	}
+	if healthyStatus != "pending" || healthyAttempts != 1 {
+		t.Fatalf("healthy job = (status=%q, attempts=%d), want (\"pending\", 1)", healthyStatus, healthyAttempts)
+	}
+
+	var ranHealthy atomic.Bool
+	q.Register(KindHydrate, func(ctx context.Context, payload []byte) error {
+		var p queueTestPayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return err
+		}
+		if p.Label != "healthy" {
+			return fmt.Errorf("unexpected job payload: %+v", p)
+		}
+		ranHealthy.Store(true)
+		return nil
+	})
+
+	// Still inside the stagger window: nothing runs yet.
+	ran, err := q.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce inside stagger window: %v", err)
+	}
+	if ran {
+		t.Fatal("RunOnce ran healthy job before its staggered run_after")
+	}
+
+	// Once the staggered run_after arrives, the healthy sibling succeeds.
+	now = time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC).Add(staleRecoveryStagger)
+	ran, err = q.RunOnce(ctx)
+	if err != nil {
+		t.Fatalf("RunOnce after stagger window: %v", err)
+	}
+	if !ran || !ranHealthy.Load() {
+		t.Fatalf("expected healthy job to run and succeed (ran=%v, ranHealthy=%v)", ran, ranHealthy.Load())
+	}
+	if err := d.QueryRow(ctx, `
+		SELECT status, attempts FROM jobs WHERE id = ?`, healthyID,
+	).Scan(&healthyStatus, &healthyAttempts); err != nil {
+		t.Fatalf("read completed healthy job: %v", err)
+	}
+	if healthyStatus != "done" || healthyAttempts != 1 {
+		t.Fatalf("completed healthy job = (status=%q, attempts=%d), want (\"done\", 1)", healthyStatus, healthyAttempts)
+	}
+}
+
+// TestRunRecoversFromHandlerPanic proves a panicking handler records a
+// permanent failure (not transient), dead-letters after 5 attempts, and leaves
+// the worker running to process subsequent jobs.
+func TestRunRecoversFromHandlerPanic(t *testing.T) {
+	d := db.NewTestDB(t)
+	q := NewQueue(d)
+	ctx := testContext(t)
+
+	var panicCalls atomic.Int32
+	healthyDone := make(chan struct{}, 1)
+	q.Register("panic_kind", func(ctx context.Context, payload []byte) error {
+		panicCalls.Add(1)
+		panic("kaboom handler")
+	})
+	q.Register(KindHydrate, func(ctx context.Context, payload []byte) error {
+		healthyDone <- struct{}{}
+		return nil
+	})
+
+	mustEnqueue(t, q, ctx, "panic_kind", "panic-job", queueTestPayload{Label: "boom"})
+	mustEnqueue(t, q, ctx, KindHydrate, "healthy-job", queueTestPayload{Label: "ok"})
+
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- q.Run(runCtx, 1)
+	}()
+
+	select {
+	case <-healthyDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("worker did not continue to run healthy job after handler panic")
+	}
+	stop()
+
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Fatalf("Run returned error after handler panic: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after context cancellation")
+	}
+
+	var (
+		id                int64
+		attempts          int
+		transientAttempts int
+		status            string
+		lastError         string
+	)
+	if err := d.QueryRow(ctx, `
+		SELECT id, attempts, transient_attempts, status, COALESCE(last_error, '')
+		FROM jobs WHERE dedupe_key = 'panic-job'`,
+	).Scan(&id, &attempts, &transientAttempts, &status, &lastError); err != nil {
+		t.Fatalf("read panicked job: %v", err)
+	}
+	if attempts != 1 {
+		t.Fatalf("attempts after panic = %d, want 1", attempts)
+	}
+	if transientAttempts != 0 {
+		t.Fatalf("transient_attempts after panic = %d, want 0 (panic must be permanent)", transientAttempts)
+	}
+	if status != "pending" {
+		t.Fatalf("status after first panic = %q, want pending", status)
+	}
+	if !strings.Contains(lastError, "job handler panicked") || !strings.Contains(lastError, "kaboom handler") {
+		t.Fatalf("last_error = %q, want panic message", lastError)
+	}
+
+	for attempt := 2; attempt <= maxAttempts; attempt++ {
+		if _, err := d.Exec(ctx, `UPDATE jobs SET run_after = ? WHERE id = ?`, db.Now(), id); err != nil {
+			t.Fatalf("force run_after for attempt %d: %v", attempt, err)
+		}
+		ran, err := q.RunOnce(ctx)
+		if err != nil {
+			t.Fatalf("attempt %d RunOnce: %v", attempt, err)
+		}
+		if !ran {
+			t.Fatalf("attempt %d RunOnce = false, want true", attempt)
+		}
+	}
+
+	if err := d.QueryRow(ctx, `
+		SELECT attempts, transient_attempts, status, COALESCE(last_error, '')
+		FROM jobs WHERE id = ?`, id,
+	).Scan(&attempts, &transientAttempts, &status, &lastError); err != nil {
+		t.Fatalf("read dead-lettered panic job: %v", err)
+	}
+	if attempts != maxAttempts {
+		t.Fatalf("attempts after 5 panics = %d, want %d", attempts, maxAttempts)
+	}
+	if transientAttempts != 0 {
+		t.Fatalf("transient_attempts after 5 panics = %d, want 0", transientAttempts)
+	}
+	if status != "failed" {
+		t.Fatalf("status after 5 panics = %q, want failed", status)
+	}
+	if got := panicCalls.Load(); got != maxAttempts {
+		t.Fatalf("panic handler calls = %d, want %d", got, maxAttempts)
 	}
 }
 
@@ -700,5 +1000,140 @@ func TestRunOnceHandlerDeletingOwnJobRecordsNoFailure(t *testing.T) {
 	}
 	if remaining != 0 {
 		t.Fatalf("jobs remaining = %d, want 0", remaining)
+	}
+}
+
+func TestCleanupFinishedCutoffsDryRunAndBatching(t *testing.T) {
+	d := db.NewTestDB(t)
+	q := NewQueue(d)
+	ctx := testContext(t)
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	q.now = func() time.Time { return now }
+
+	insertJob := func(kind, status string, createdAt, runAfter time.Time) int64 {
+		t.Helper()
+		var id int64
+		if err := d.WriteQueryRow(ctx, `
+			INSERT INTO jobs (kind, status, payload, created_at, run_after)
+			VALUES (?, ?, '{}', ?, ?) RETURNING id`,
+			kind, status, db.FormatTime(createdAt), db.FormatTime(runAfter)).Scan(&id); err != nil {
+			t.Fatalf("insert job %s/%s: %v", kind, status, err)
+		}
+		return id
+	}
+
+	// Done jobs: 7-day cutoff using max(created_at, run_after).
+	doneOld := insertJob("done_old", "done", now.Add(-8*24*time.Hour), now.Add(-8*24*time.Hour))
+	doneOldRunAfterRecent := insertJob("done_old_recent_run", "done", now.Add(-10*24*time.Hour), now.Add(-2*24*time.Hour))
+	doneOldCreatedRecent := insertJob("done_recent_created", "done", now.Add(-2*24*time.Hour), now.Add(-10*24*time.Hour))
+	doneBoundary := insertJob("done_boundary", "done", now.Add(-DoneJobMaxAge), now.Add(-DoneJobMaxAge))
+
+	// Failed jobs: 30-day cutoff using max(created_at, run_after).
+	failedOld := insertJob("failed_old", "failed", now.Add(-31*24*time.Hour), now.Add(-31*24*time.Hour))
+	failed8d := insertJob("failed_8d", "failed", now.Add(-8*24*time.Hour), now.Add(-8*24*time.Hour))
+	failedOldRunAfterRecent := insertJob("failed_old_recent_run", "failed", now.Add(-40*24*time.Hour), now.Add(-10*24*time.Hour))
+	failedOldCreatedRecent := insertJob("failed_recent_created", "failed", now.Add(-10*24*time.Hour), now.Add(-40*24*time.Hour))
+	failedBoundary := insertJob("failed_boundary", "failed", now.Add(-FailedJobMaxAge), now.Add(-FailedJobMaxAge))
+
+	// Active jobs must never be deleted regardless of age.
+	pendingOld := insertJob("pending_old", "pending", now.Add(-60*24*time.Hour), now.Add(-60*24*time.Hour))
+	runningOld := insertJob("running_old", "running", now.Add(-60*24*time.Hour), now.Add(-60*24*time.Hour))
+
+	// Add enough old done jobs to force multiple DELETE batches (> jobCleanupBatchSize).
+	const extraBatchRows = jobCleanupBatchSize + 50
+	tx, err := d.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin batch seed tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	oldDoneStr := db.FormatTime(now.Add(-9 * 24 * time.Hour))
+	for i := 0; i < extraBatchRows; i++ {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO jobs (kind, status, payload, created_at, run_after)
+			VALUES ('batch_done', 'done', '{}', ?, ?)`, oldDoneStr, oldDoneStr); err != nil {
+			t.Fatalf("insert batch job %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit batch seed tx: %v", err)
+	}
+
+	wantDeleted := extraBatchRows + 2 // extraBatchRows + doneOld + failedOld
+	var totalBefore int
+	if err := d.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&totalBefore); err != nil {
+		t.Fatalf("count jobs before: %v", err)
+	}
+
+	dryCount, err := q.CleanupFinished(ctx, true)
+	if err != nil {
+		t.Fatalf("CleanupFinished(dryRun=true): %v", err)
+	}
+	if dryCount != wantDeleted {
+		t.Fatalf("dry-run count = %d, want %d", dryCount, wantDeleted)
+	}
+
+	var totalAfterDry int
+	if err := d.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&totalAfterDry); err != nil {
+		t.Fatalf("count jobs after dry run: %v", err)
+	}
+	if totalAfterDry != totalBefore {
+		t.Fatalf("dry run modified jobs table: got %d rows, want %d", totalAfterDry, totalBefore)
+	}
+
+	deleted, err := q.CleanupFinished(ctx, false)
+	if err != nil {
+		t.Fatalf("CleanupFinished(dryRun=false): %v", err)
+	}
+	if deleted != wantDeleted {
+		t.Fatalf("deleted = %d, want %d (must match dry run)", deleted, wantDeleted)
+	}
+
+	exists := func(id int64) bool {
+		t.Helper()
+		var n int
+		if err := d.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE id = ?`, id).Scan(&n); err != nil {
+			t.Fatalf("check job %d: %v", id, err)
+		}
+		return n == 1
+	}
+
+	for name, id := range map[string]int64{
+		"doneOld":   doneOld,
+		"failedOld": failedOld,
+	} {
+		if exists(id) {
+			t.Errorf("%s (id=%d) still exists after cleanup", name, id)
+		}
+	}
+	for name, id := range map[string]int64{
+		"doneOldRunAfterRecent":   doneOldRunAfterRecent,
+		"doneOldCreatedRecent":    doneOldCreatedRecent,
+		"doneBoundary":            doneBoundary,
+		"failed8d":                failed8d,
+		"failedOldRunAfterRecent": failedOldRunAfterRecent,
+		"failedOldCreatedRecent":  failedOldCreatedRecent,
+		"failedBoundary":          failedBoundary,
+		"pendingOld":              pendingOld,
+		"runningOld":              runningOld,
+	} {
+		if !exists(id) {
+			t.Errorf("%s (id=%d) was deleted, want preserved", name, id)
+		}
+	}
+
+	var remainingBatch int
+	if err := d.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE kind = 'batch_done'`).Scan(&remainingBatch); err != nil {
+		t.Fatalf("count remaining batch jobs: %v", err)
+	}
+	if remainingBatch != 0 {
+		t.Errorf("remaining batch_done jobs = %d, want 0", remainingBatch)
+	}
+
+	secondRun, err := q.CleanupFinished(ctx, false)
+	if err != nil {
+		t.Fatalf("second CleanupFinished: %v", err)
+	}
+	if secondRun != 0 {
+		t.Errorf("second CleanupFinished deleted %d, want 0", secondRun)
 	}
 }

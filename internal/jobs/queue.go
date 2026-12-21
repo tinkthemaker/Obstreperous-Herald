@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -57,6 +58,9 @@ const (
 	// queueErrorBackoff is how long a worker waits after an infrastructure
 	// error before polling again, so a transient database outage does not spin.
 	queueErrorBackoff = time.Second
+	// staleRecoveryStagger separates requeued jobs that were interrupted while
+	// running, so a crash-looping job dead-letters without dragging siblings down.
+	staleRecoveryStagger = 30 * time.Second
 )
 
 // Queue is a SQLite-backed job queue. It is safe for concurrent use.
@@ -220,11 +224,19 @@ func (q *Queue) RunOnce(ctx context.Context) (bool, error) {
 }
 
 // invoke calls the registered handler for job outside the claim transaction.
-func (q *Queue) invoke(ctx context.Context, job claimedJob) error {
+// Panics are recovered and returned as permanent errors so the worker keeps
+// running and the job eventually dead-letters instead of looping forever.
+func (q *Queue) invoke(ctx context.Context, job claimedJob) (err error) {
 	fn, ok := q.handle(job.kind)
 	if !ok {
 		return fmt.Errorf("no handler registered for job kind %q", job.kind)
 	}
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("job handler panicked", "job_id", job.id, "kind", job.kind, "panic", r, "stack", string(debug.Stack()))
+			err = fmt.Errorf("job handler panicked: %v", r)
+		}
+	}()
 	return fn(ctx, job.payload)
 }
 
@@ -396,20 +408,74 @@ func (q *Queue) PendingCount(ctx context.Context) (int64, error) {
 }
 
 // RecoverStaleRunning resets jobs stranded in 'running' by a crash or kill, so
-// a fresh queue process runs them again. It returns how many rows were reset.
+// a fresh queue process runs them again. Each recovery counts as an attempt and
+// dead-letters jobs that reach maxAttempts. Surviving jobs are staggered apart
+// so a single crash-looping job dead-letters before healthy siblings are
+// retried. It returns how many rows were updated.
 func (q *Queue) RecoverStaleRunning(ctx context.Context) (int64, error) {
-	res, err := q.db.Exec(ctx, `
-		UPDATE jobs
-		SET status = 'pending', run_after = ?
-		WHERE status = 'running'`, db.FormatTime(q.now()))
+	tx, err := q.db.Begin(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("recover stale running jobs: %w", err)
+		return 0, fmt.Errorf("begin recover stale running jobs: %w", err)
 	}
-	recovered, err := res.RowsAffected()
+	defer func() { _ = tx.Rollback() }()
+
+	type staleJob struct {
+		id       int64
+		attempts int64
+	}
+	rows, err := tx.Query(ctx, `SELECT id, attempts FROM jobs WHERE status = 'running' ORDER BY id`)
 	if err != nil {
-		return 0, fmt.Errorf("recover stale running jobs: %w", err)
+		return 0, fmt.Errorf("query stale running jobs: %w", err)
 	}
-	return recovered, nil
+	var stale []staleJob
+	for rows.Next() {
+		var j staleJob
+		if err := rows.Scan(&j.id, &j.attempts); err != nil {
+			rows.Close()
+			return 0, fmt.Errorf("scan stale running job: %w", err)
+		}
+		stale = append(stale, j)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, fmt.Errorf("iterate stale running jobs: %w", err)
+	}
+	rows.Close()
+	if len(stale) == 0 {
+		return 0, nil
+	}
+
+	now := q.now()
+	pendingIdx := 0
+	for _, j := range stale {
+		nextAttempts := j.attempts + 1
+		if nextAttempts >= maxAttempts {
+			if _, err := tx.Exec(ctx, `
+				UPDATE jobs
+				SET status = 'failed',
+				    attempts = ?,
+				    run_after = ?,
+				    last_error = COALESCE(NULLIF(last_error, ''), 'job interrupted while running')
+				WHERE id = ?`, nextAttempts, db.FormatTime(now), j.id); err != nil {
+				return 0, fmt.Errorf("dead-letter stale running job %d: %w", j.id, err)
+			}
+			continue
+		}
+		runAfter := now.Add(time.Duration(pendingIdx) * staleRecoveryStagger)
+		pendingIdx++
+		if _, err := tx.Exec(ctx, `
+			UPDATE jobs
+			SET status = 'pending',
+			    attempts = ?,
+			    run_after = ?
+			WHERE id = ?`, nextAttempts, db.FormatTime(runAfter), j.id); err != nil {
+			return 0, fmt.Errorf("requeue stale running job %d: %w", j.id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit recover stale running jobs: %w", err)
+	}
+	return int64(len(stale)), nil
 }
 
 // RetryFailed gives dead-lettered jobs a fresh start and returns how many it
@@ -493,4 +559,64 @@ func countRetryable(ctx context.Context, tx db.DBTX, args []any) (map[string]int
 		return nil, fmt.Errorf("count failed jobs: %w", err)
 	}
 	return counts, nil
+}
+
+const (
+	// DoneJobMaxAge is how long finished 'done' jobs are kept before cleanup.
+	DoneJobMaxAge = 7 * 24 * time.Hour
+	// FailedJobMaxAge is how long dead-lettered 'failed' jobs are kept before cleanup.
+	FailedJobMaxAge = 30 * 24 * time.Hour
+	// jobCleanupBatchSize caps how many finished jobs one DELETE statement removes
+	// so cleaning a large backlog does not hold the single write connection long.
+	jobCleanupBatchSize = 1000
+)
+
+// CleanupFinished deletes 'done' jobs older than DoneJobMaxAge and 'failed'
+// jobs older than FailedJobMaxAge, measuring age from max(created_at, run_after).
+// When dryRun is true it only returns how many rows match.
+func CleanupFinished(ctx context.Context, d *db.DB, now time.Time, dryRun bool) (int, error) {
+	nowUTC := now.UTC()
+	doneCutoff := db.FormatTime(nowUTC.Add(-DoneJobMaxAge))
+	failedCutoff := db.FormatTime(nowUTC.Add(-FailedJobMaxAge))
+
+	if dryRun {
+		var count int
+		if err := d.QueryRow(ctx, `
+			SELECT count(*) FROM jobs
+			WHERE (status = 'done' AND max(created_at, run_after) < ?)
+			   OR (status = 'failed' AND max(created_at, run_after) < ?)`,
+			doneCutoff, failedCutoff).Scan(&count); err != nil {
+			return 0, fmt.Errorf("count finished jobs for cleanup: %w", err)
+		}
+		return count, nil
+	}
+
+	total := 0
+	for {
+		res, err := d.Exec(ctx, `
+			DELETE FROM jobs
+			WHERE id IN (
+				SELECT id FROM jobs
+				WHERE (status = 'done' AND max(created_at, run_after) < ?)
+				   OR (status = 'failed' AND max(created_at, run_after) < ?)
+				ORDER BY id
+				LIMIT ?
+			)`, doneCutoff, failedCutoff, jobCleanupBatchSize)
+		if err != nil {
+			return total, fmt.Errorf("delete finished jobs batch: %w", err)
+		}
+		deleted, err := res.RowsAffected()
+		if err != nil {
+			return total, fmt.Errorf("count deleted finished jobs: %w", err)
+		}
+		total += int(deleted)
+		if deleted < jobCleanupBatchSize {
+			return total, nil
+		}
+	}
+}
+
+// CleanupFinished deletes old finished jobs using the queue's database and clock.
+func (q *Queue) CleanupFinished(ctx context.Context, dryRun bool) (int, error) {
+	return CleanupFinished(ctx, q.db, q.now(), dryRun)
 }

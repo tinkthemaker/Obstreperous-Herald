@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -298,12 +299,38 @@ func (p *Poller) pollDueFeeds(ctx context.Context) {
 		go func(feedID int64) {
 			defer wg.Done()
 			defer func() { <-semaphore }()
+			defer func() {
+				if r := recover(); r != nil {
+					p.recordPollPanic(ctx, feedID, r)
+				}
+			}()
 			if err := p.PollFeedNow(ctx, feedID); err != nil {
 				pollerLogError(ctx, "poll feed", err, "feed_id", feedID)
 			}
 		}(feedID)
 	}
 	wg.Wait()
+}
+
+// recordPollPanic logs a panic from a background feed poll and records a poll
+// failure using the feed's current error count so exponential backoff applies.
+func (p *Poller) recordPollPanic(ctx context.Context, feedID int64, r any) {
+	slog.Error("poll feed panicked", "feed_id", feedID, "panic", r, "stack", string(debug.Stack()))
+	if ctx.Err() != nil {
+		return
+	}
+	bookkeepingCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	var errorCount int
+	if err := p.db.QueryRow(bookkeepingCtx, `SELECT error_count FROM feeds WHERE id = ?`, feedID).Scan(&errorCount); err != nil {
+		if !errors.Is(err, db.ErrNoRows) {
+			pollerLogError(ctx, "load feed error count after panic", err, "feed_id", feedID)
+		}
+		return
+	}
+	if err := p.recordPollFailure(bookkeepingCtx, feedID, errorCount, pollerShortError(fmt.Errorf("poll panic: %v", r))); err != nil {
+		pollerLogError(ctx, "record feed panic failure", err, "feed_id", feedID)
+	}
 }
 
 // pollNewArticle is one inserted article that still needs a follow-up job.

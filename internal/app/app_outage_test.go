@@ -235,6 +235,61 @@ func TestSocialSchedulerDoesNotReviveFailedJobs(t *testing.T) {
 	}
 }
 
+// Startup and periodic schedulers must not revive a retention_prune or
+// edition_generate job that RecoverStaleRunning already dead-lettered in the
+// current dedupe bucket.
+func TestStartupSchedulersDoNotReviveCrashLoopingJobs(t *testing.T) {
+	ctx := context.Background()
+	application, d, _ := newOutageTestApp(t)
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+	if err := application.enqueueRetentionPrune(ctx, now); err != nil {
+		t.Fatalf("initial enqueueRetentionPrune: %v", err)
+	}
+	if err := application.enqueueEditionGeneration(ctx, now); err != nil {
+		t.Fatalf("initial enqueueEditionGeneration: %v", err)
+	}
+
+	if _, err := d.Exec(ctx, `UPDATE jobs SET status = 'running', attempts = 4`); err != nil {
+		t.Fatalf("seed crash-looping jobs: %v", err)
+	}
+	recovered, err := application.Queue.RecoverStaleRunning(ctx)
+	if err != nil {
+		t.Fatalf("RecoverStaleRunning: %v", err)
+	}
+	if recovered != 2 {
+		t.Fatalf("RecoverStaleRunning = %d, want 2", recovered)
+	}
+
+	// Re-offer the same dedupe bucket, as a server restart would.
+	if err := application.enqueueRetentionPrune(ctx, now.Add(time.Minute)); err != nil {
+		t.Fatalf("repeat enqueueRetentionPrune: %v", err)
+	}
+	if err := application.enqueueEditionGeneration(ctx, now.Add(time.Minute)); err != nil {
+		t.Fatalf("repeat enqueueEditionGeneration: %v", err)
+	}
+
+	for _, kind := range []string{jobs.KindRetentionPrune, jobs.KindEditionGenerate} {
+		var (
+			count    int
+			status   string
+			attempts int
+		)
+		if err := d.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE kind = ?`, kind).Scan(&count); err != nil {
+			t.Fatalf("count %s: %v", kind, err)
+		}
+		if count != 1 {
+			t.Fatalf("%s job rows = %d, want 1", kind, count)
+		}
+		if err := d.QueryRow(ctx, `SELECT status, attempts FROM jobs WHERE kind = ?`, kind).Scan(&status, &attempts); err != nil {
+			t.Fatalf("read %s: %v", kind, err)
+		}
+		if status != "failed" || attempts != 5 {
+			t.Errorf("%s after reschedule = (status=%q, attempts=%d), want (\"failed\", 5)", kind, status, attempts)
+		}
+	}
+}
+
 // A job that fails for good after a week-long outage must outlive the next
 // cleanup, or there is nothing left for retry-jobs to recover.
 func TestRetentionKeepsNewlyFailedJobs(t *testing.T) {
@@ -266,8 +321,14 @@ func TestRetentionKeepsNewlyFailedJobs(t *testing.T) {
 			t.Fatalf("cleanup (dryRun=%v) deleted %d just-failed jobs", dryRun, n)
 		}
 	}
-	if n := prune(time.Now().Add(8*24*time.Hour), false); n != 1 {
-		t.Fatalf("cleanup a week after the failure deleted %d jobs, want 1", n)
+	if n := prune(time.Now().Add(8*24*time.Hour), false); n != 0 {
+		t.Fatalf("cleanup 8 days after the failure deleted %d jobs, want 0", n)
+	}
+	if n := prune(time.Now().Add(jobs.FailedJobMaxAge+24*time.Hour), true); n != 1 {
+		t.Fatalf("dry-run cleanup after 30 days deleted %d jobs, want 1", n)
+	}
+	if n := prune(time.Now().Add(jobs.FailedJobMaxAge+24*time.Hour), false); n != 1 {
+		t.Fatalf("cleanup after 30 days deleted %d jobs, want 1", n)
 	}
 }
 

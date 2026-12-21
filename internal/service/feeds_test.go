@@ -535,6 +535,48 @@ func TestGetHealthEmbeddedArticleCount(t *testing.T) {
 	}
 }
 
+func TestGetHealthJobCounts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	d := db.NewTestDB(t)
+	svc := service.NewFeedService(d, nil, nil, nil)
+	now := time.Now().UTC()
+
+	insertJob := func(kind, status string, runAfter time.Time, lastError string) {
+		t.Helper()
+		if _, err := d.Exec(ctx, `
+			INSERT INTO jobs (kind, status, payload, run_after, last_error)
+			VALUES (?, ?, '{"secret":"do-not-expose"}', ?, NULLIF(?, ''))`,
+			kind, status, db.FormatTime(runAfter), lastError); err != nil {
+			t.Fatalf("insert job %s/%s: %v", kind, status, err)
+		}
+	}
+
+	// Runnable pending (2), delayed pending (1), failed (2), running (1), done (1).
+	insertJob("embed", "pending", now.Add(-time.Minute), "")
+	insertJob("hydrate", "pending", now, "")
+	insertJob("embed", "pending", now.Add(time.Hour), "temporary rate limit")
+	insertJob("embed", "failed", now.Add(-2*time.Hour), "provider error with https://secret.example")
+	insertJob("cluster", "failed", now.Add(-time.Hour), "bad response")
+	insertJob("embed", "running", now.Add(-time.Minute), "")
+	insertJob("embed", "done", now.Add(-time.Minute), "")
+
+	health, err := svc.GetHealth(ctx)
+	if err != nil {
+		t.Fatalf("GetHealth: %v", err)
+	}
+	if health.PendingJobs != 3 {
+		t.Errorf("PendingJobs = %d, want 3 (includes runnable and delayed pending)", health.PendingJobs)
+	}
+	if health.FailedJobs != 2 {
+		t.Errorf("FailedJobs = %d, want 2", health.FailedJobs)
+	}
+	if health.DelayedJobs != 1 {
+		t.Errorf("DelayedJobs = %d, want 1", health.DelayedJobs)
+	}
+}
+
 func TestFeedValidationAndCategoryUpdate(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()

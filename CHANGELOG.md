@@ -8,15 +8,18 @@ All notable user-facing changes to Edition are documented here. **Settings -> Re
 - **Use almost any AI service:** Set a role's provider to `openai` to use any service or local server that offers `/chat/completions`, such as OpenRouter, OpenAI, LM Studio, or llama.cpp. It works for story decisions, summaries, and embeddings, and each role can use a different one. See `docs/ai-providers.md` for setup and how chat models compare with a dedicated decision model.
 - **`edition retry-jobs`:** Gives background jobs that failed for good a fresh start, so articles left ungrouped by an earlier AI outage can be grouped. Use `--kind` to pick one kind of job and `--dry-run` to only count them.
 - **Content-Security-Policy headers:** Edition now sends a `Content-Security-Policy` header on the app shell (`index.html`, `/`, and client-side routes) and on the service worker (`/sw.js`). Inline scripts are blocked except for the SHA-256 hash of Edition's own pre-paint theme script, computed from the served `index.html` at startup, while keeping Google Fonts, feed images, and offline sync working.
+- **Failed and delayed job health counts:** `/api/health` now reports `failed_jobs` and `delayed_jobs` counts alongside `pending_jobs` without exposing error text, URLs, or payloads.
 
 ### Changed
 - **Consistent story ranking everywhere:** The reading stream, Front Page candidate selection, and offline reading now share one ranking formula, including the boost from followed, unmuted social accounts.
 - **Offline social boost syncing:** Synced articles and story clusters now include `followed_sharer_count`, existing offline caches run one automatic full sync on upgrade to backfill it (defaulting to 0 until that finishes), and delta sync updates stories when backlink, semantic, or direct cluster attachments and author follow or mute states change.
 - **Lazy-loaded Settings and topic manager:** **Settings** (including release notes) and **Manage topics** now load on demand instead of slowing down initial startup, and their split chunks are still precached for offline use.
+- **Automatic finished job cleanup:** Edition now deletes `done` jobs after 7 days and `failed` jobs after 30 days at startup and daily in batches of 1,000, even when article retention is disabled, without deleting articles. `edition prune` uses the same limits.
 
 ### Fixed
 - **Lost work during AI outages:** Edition used to give up on an article after about 15 seconds of AI provider trouble and never grouped it into stories or topics. It now keeps trying for up to 7 days, including when a key is rejected or a quota runs out, and retries right away after a restart.
 - **Recovery after server upgrades:** If a tab stays open across an Edition upgrade and tries to open a dialog whose script was replaced, Edition now shows a **Reload** prompt with a **Close** button instead of a blank screen.
+- **Contained background panics:** Unexpected panics in a background job handler or feed poll no longer crash the server. Affected jobs record a failure and stop after 5 attempts (including jobs interrupted by a process crash on restart), and panicking feeds back off normally while other feeds keep updating.
 
 ## 2026-12-19: v2026.12.19 - Agent CLI, Hybrid Search, Retention Cleanup, OIDC, Pluggable AI, and Image Viewer
 

@@ -13,6 +13,7 @@ import (
 	"github.com/obra/edition/internal/api"
 	"github.com/obra/edition/internal/config"
 	"github.com/obra/edition/internal/db"
+	"github.com/obra/edition/internal/jobs"
 	"github.com/obra/edition/internal/model"
 	"github.com/obra/edition/internal/service"
 )
@@ -186,5 +187,117 @@ func TestAppJSONFeedWiringEndToEndAndSSRF(t *testing.T) {
 	_ = d.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE kind = ?`, service.JobKindSocialTimelinePoll).Scan(&pollJobs)
 	if pollJobs != 1 {
 		t.Errorf("scheduled timeline poll jobs = %d, want 1", pollJobs)
+	}
+}
+
+func TestAppRunServerCleansFinishedJobsWithRetentionDisabled(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	d := db.NewTestDB(t)
+	now := time.Now().UTC()
+
+	var feedID, articleID int64
+	if err := d.WriteQueryRow(ctx,
+		`INSERT INTO feeds (kind, url, title) VALUES ('rss', 'https://example.com/cleanup.xml', 'Cleanup Feed') RETURNING id`,
+	).Scan(&feedID); err != nil {
+		t.Fatalf("insert feed: %v", err)
+	}
+	if err := d.WriteQueryRow(ctx, `
+		INSERT INTO articles (feed_id, guid, url, title, published_at, is_read)
+		VALUES (?, 'old-read', 'https://example.com/old-read', 'Old Read', ?, 1) RETURNING id`,
+		feedID, db.FormatTime(now.Add(-90*24*time.Hour))).Scan(&articleID); err != nil {
+		t.Fatalf("insert article: %v", err)
+	}
+
+	insertJob := func(kind, status string, age time.Duration) int64 {
+		t.Helper()
+		ts := db.FormatTime(now.Add(-age))
+		var id int64
+		if err := d.WriteQueryRow(ctx, `
+			INSERT INTO jobs (kind, status, payload, created_at, run_after)
+			VALUES (?, ?, '{}', ?, ?) RETURNING id`,
+			kind, status, ts, ts).Scan(&id); err != nil {
+			t.Fatalf("insert job %s/%s: %v", kind, status, err)
+		}
+		return id
+	}
+
+	doneOld := insertJob("done_old", "done", jobs.DoneJobMaxAge+24*time.Hour)
+	doneRecent := insertJob("done_recent", "done", 24*time.Hour)
+	failedOld := insertJob("failed_old", "failed", jobs.FailedJobMaxAge+24*time.Hour)
+	failed8d := insertJob("failed_8d", "failed", 8*24*time.Hour)
+	var pendingOld int64
+	if err := d.WriteQueryRow(ctx, `
+		INSERT INTO jobs (kind, status, payload, created_at, run_after)
+		VALUES ('pending_old', 'pending', '{}', ?, ?) RETURNING id`,
+		db.FormatTime(now.Add(-40*24*time.Hour)), db.FormatTime(now.Add(time.Hour))).Scan(&pendingOld); err != nil {
+		t.Fatalf("insert pending_old job: %v", err)
+	}
+
+	application, err := New(ctx, config.Config{
+		Addr:          "127.0.0.1:0",
+		SessionSecret: "app-job-cleanup-test-secret",
+		Timezone:      "UTC",
+	}, WithDB(d))
+	if err != nil {
+		t.Fatalf("app.New: %v", err)
+	}
+	if application.Cfg.RetentionEnabled() {
+		t.Fatal("expected default config to have retention disabled")
+	}
+
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- application.RunServer(runCtx)
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var remaining int
+		if err := d.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE id IN (?, ?)`, doneOld, failedOld).Scan(&remaining); err != nil {
+			t.Fatalf("count old finished jobs: %v", err)
+		}
+		if remaining == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			stop()
+			<-runErr
+			t.Fatalf("RunServer did not clean up old finished jobs; %d remain", remaining)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	stop()
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Fatalf("RunServer returned error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunServer did not stop after cancel")
+	}
+
+	var articleCount int
+	if err := d.QueryRow(ctx, `SELECT count(*) FROM articles WHERE id = ?`, articleID).Scan(&articleCount); err != nil {
+		t.Fatalf("count article: %v", err)
+	}
+	if articleCount != 1 {
+		t.Errorf("old read article count = %d, want 1 (job cleanup must never delete articles)", articleCount)
+	}
+	for name, id := range map[string]int64{
+		"doneRecent": doneRecent,
+		"failed8d":   failed8d,
+		"pendingOld": pendingOld,
+	} {
+		var count int
+		if err := d.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE id = ?`, id).Scan(&count); err != nil {
+			t.Fatalf("count %s: %v", name, err)
+		}
+		if count != 1 {
+			t.Errorf("%s (id=%d) was deleted, want preserved", name, id)
+		}
 	}
 }
