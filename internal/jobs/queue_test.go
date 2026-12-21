@@ -702,3 +702,138 @@ func TestRunOnceHandlerDeletingOwnJobRecordsNoFailure(t *testing.T) {
 		t.Fatalf("jobs remaining = %d, want 0", remaining)
 	}
 }
+
+func TestCleanupFinishedCutoffsDryRunAndBatching(t *testing.T) {
+	d := db.NewTestDB(t)
+	q := NewQueue(d)
+	ctx := testContext(t)
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	q.now = func() time.Time { return now }
+
+	insertJob := func(kind, status string, createdAt, runAfter time.Time) int64 {
+		t.Helper()
+		var id int64
+		if err := d.WriteQueryRow(ctx, `
+			INSERT INTO jobs (kind, status, payload, created_at, run_after)
+			VALUES (?, ?, '{}', ?, ?) RETURNING id`,
+			kind, status, db.FormatTime(createdAt), db.FormatTime(runAfter)).Scan(&id); err != nil {
+			t.Fatalf("insert job %s/%s: %v", kind, status, err)
+		}
+		return id
+	}
+
+	// Done jobs: 7-day cutoff using max(created_at, run_after).
+	doneOld := insertJob("done_old", "done", now.Add(-8*24*time.Hour), now.Add(-8*24*time.Hour))
+	doneOldRunAfterRecent := insertJob("done_old_recent_run", "done", now.Add(-10*24*time.Hour), now.Add(-2*24*time.Hour))
+	doneOldCreatedRecent := insertJob("done_recent_created", "done", now.Add(-2*24*time.Hour), now.Add(-10*24*time.Hour))
+	doneBoundary := insertJob("done_boundary", "done", now.Add(-DoneJobMaxAge), now.Add(-DoneJobMaxAge))
+
+	// Failed jobs: 30-day cutoff using max(created_at, run_after).
+	failedOld := insertJob("failed_old", "failed", now.Add(-31*24*time.Hour), now.Add(-31*24*time.Hour))
+	failed8d := insertJob("failed_8d", "failed", now.Add(-8*24*time.Hour), now.Add(-8*24*time.Hour))
+	failedOldRunAfterRecent := insertJob("failed_old_recent_run", "failed", now.Add(-40*24*time.Hour), now.Add(-10*24*time.Hour))
+	failedOldCreatedRecent := insertJob("failed_recent_created", "failed", now.Add(-10*24*time.Hour), now.Add(-40*24*time.Hour))
+	failedBoundary := insertJob("failed_boundary", "failed", now.Add(-FailedJobMaxAge), now.Add(-FailedJobMaxAge))
+
+	// Active jobs must never be deleted regardless of age.
+	pendingOld := insertJob("pending_old", "pending", now.Add(-60*24*time.Hour), now.Add(-60*24*time.Hour))
+	runningOld := insertJob("running_old", "running", now.Add(-60*24*time.Hour), now.Add(-60*24*time.Hour))
+
+	// Add enough old done jobs to force multiple DELETE batches (> jobCleanupBatchSize).
+	const extraBatchRows = jobCleanupBatchSize + 50
+	tx, err := d.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin batch seed tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	oldDoneStr := db.FormatTime(now.Add(-9 * 24 * time.Hour))
+	for i := 0; i < extraBatchRows; i++ {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO jobs (kind, status, payload, created_at, run_after)
+			VALUES ('batch_done', 'done', '{}', ?, ?)`, oldDoneStr, oldDoneStr); err != nil {
+			t.Fatalf("insert batch job %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit batch seed tx: %v", err)
+	}
+
+	wantDeleted := extraBatchRows + 2 // extraBatchRows + doneOld + failedOld
+	var totalBefore int
+	if err := d.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&totalBefore); err != nil {
+		t.Fatalf("count jobs before: %v", err)
+	}
+
+	dryCount, err := q.CleanupFinished(ctx, true)
+	if err != nil {
+		t.Fatalf("CleanupFinished(dryRun=true): %v", err)
+	}
+	if dryCount != wantDeleted {
+		t.Fatalf("dry-run count = %d, want %d", dryCount, wantDeleted)
+	}
+
+	var totalAfterDry int
+	if err := d.QueryRow(ctx, `SELECT count(*) FROM jobs`).Scan(&totalAfterDry); err != nil {
+		t.Fatalf("count jobs after dry run: %v", err)
+	}
+	if totalAfterDry != totalBefore {
+		t.Fatalf("dry run modified jobs table: got %d rows, want %d", totalAfterDry, totalBefore)
+	}
+
+	deleted, err := q.CleanupFinished(ctx, false)
+	if err != nil {
+		t.Fatalf("CleanupFinished(dryRun=false): %v", err)
+	}
+	if deleted != wantDeleted {
+		t.Fatalf("deleted = %d, want %d (must match dry run)", deleted, wantDeleted)
+	}
+
+	exists := func(id int64) bool {
+		t.Helper()
+		var n int
+		if err := d.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE id = ?`, id).Scan(&n); err != nil {
+			t.Fatalf("check job %d: %v", id, err)
+		}
+		return n == 1
+	}
+
+	for name, id := range map[string]int64{
+		"doneOld":   doneOld,
+		"failedOld": failedOld,
+	} {
+		if exists(id) {
+			t.Errorf("%s (id=%d) still exists after cleanup", name, id)
+		}
+	}
+	for name, id := range map[string]int64{
+		"doneOldRunAfterRecent":   doneOldRunAfterRecent,
+		"doneOldCreatedRecent":    doneOldCreatedRecent,
+		"doneBoundary":            doneBoundary,
+		"failed8d":                failed8d,
+		"failedOldRunAfterRecent": failedOldRunAfterRecent,
+		"failedOldCreatedRecent":  failedOldCreatedRecent,
+		"failedBoundary":          failedBoundary,
+		"pendingOld":              pendingOld,
+		"runningOld":              runningOld,
+	} {
+		if !exists(id) {
+			t.Errorf("%s (id=%d) was deleted, want preserved", name, id)
+		}
+	}
+
+	var remainingBatch int
+	if err := d.QueryRow(ctx, `SELECT count(*) FROM jobs WHERE kind = 'batch_done'`).Scan(&remainingBatch); err != nil {
+		t.Fatalf("count remaining batch jobs: %v", err)
+	}
+	if remainingBatch != 0 {
+		t.Errorf("remaining batch_done jobs = %d, want 0", remainingBatch)
+	}
+
+	secondRun, err := q.CleanupFinished(ctx, false)
+	if err != nil {
+		t.Fatalf("second CleanupFinished: %v", err)
+	}
+	if secondRun != 0 {
+		t.Errorf("second CleanupFinished deleted %d, want 0", secondRun)
+	}
+}

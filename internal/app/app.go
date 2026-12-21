@@ -76,6 +76,8 @@ const (
 	socialBacklinkBatchLimit = 15
 	// retentionInterval is how often automatic retention runs when enabled.
 	retentionInterval = 24 * time.Hour
+	// jobCleanupInterval is how often finished jobs are cleaned up.
+	jobCleanupInterval = 24 * time.Hour
 )
 
 // App holds every wired subsystem of an Edition server.
@@ -827,6 +829,12 @@ func (a *App) RunServer(ctx context.Context) error {
 		a.runSocialScheduler(ctx)
 	}()
 
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		a.runJobCleanup(ctx)
+	}()
+
 	if a.Cfg.RetentionEnabled() {
 		wg.Add(1)
 		go func() {
@@ -908,6 +916,36 @@ func (a *App) runSocialScheduler(ctx context.Context) {
 				slog.Error("enqueue periodic social jobs", "error", err)
 			}
 		}
+	}
+}
+
+// runJobCleanup deletes old finished jobs at startup and every
+// jobCleanupInterval whether or not article retention is enabled.
+func (a *App) runJobCleanup(ctx context.Context) {
+	a.cleanupFinishedJobs(ctx)
+
+	ticker := time.NewTicker(jobCleanupInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.cleanupFinishedJobs(ctx)
+		}
+	}
+}
+
+func (a *App) cleanupFinishedJobs(ctx context.Context) {
+	deleted, err := a.Queue.CleanupFinished(ctx, false)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("cleanup finished jobs", "error", err)
+		}
+		return
+	}
+	if deleted > 0 {
+		slog.Info("cleaned up finished jobs", "deleted", deleted)
 	}
 }
 

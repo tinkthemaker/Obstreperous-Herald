@@ -268,6 +268,8 @@ export interface HealthStatus {
   version?: string
   db_ok: boolean
   pending_jobs: number
+  failed_jobs?: number
+  delayed_jobs?: number
   feed_count: number
   article_count: number
   last_cluster_run?: string
