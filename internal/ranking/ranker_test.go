@@ -3,7 +3,11 @@ package ranking
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"math/rand"
+	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -409,5 +413,267 @@ func TestRankerComputeRankScoreWithSocialAndFollowedSharerCounts(t *testing.T) {
 	}
 	if _, _, ok := rankerTestScore(t, ctx, d, art2); !ok {
 		t.Error("kind='social' article has no article_scores row, want it scored")
+	}
+}
+
+func referenceRankEmbedScore(target []float32, sources []rankFeedbackSource, now time.Time) float64 {
+	if len(target) == 0 {
+		return 0
+	}
+	var positive, negative []rankCandidate
+	for _, source := range sources {
+		if len(source.vector) != len(target) {
+			continue
+		}
+		sim := db.CosineSimilarity(target, source.vector)
+		if sim < rankSimilarityFloor {
+			continue
+		}
+		ageDays := now.Sub(source.createdAt).Hours() / 24
+		if ageDays < 0 {
+			ageDays = 0
+		}
+		candidate := rankCandidate{
+			sim:          sim,
+			contribution: sim * math.Exp(-ageDays/rankFeedbackHalfLifeDays),
+		}
+		if source.value > 0 {
+			positive = append(positive, candidate)
+		} else {
+			negative = append(negative, candidate)
+		}
+	}
+	sort.Slice(positive, func(i, j int) bool { return positive[i].sim > positive[j].sim })
+	sort.Slice(negative, func(i, j int) bool { return negative[i].sim > negative[j].sim })
+	mean := func(cs []rankCandidate) float64 {
+		n := len(cs)
+		if n > rankTopFeedbackSources {
+			n = rankTopFeedbackSources
+		}
+		if n == 0 {
+			return 0
+		}
+		sum := 0.0
+		for i := 0; i < n; i++ {
+			sum += cs[i].contribution
+		}
+		return sum / float64(n)
+	}
+	return mean(positive) - mean(negative)
+}
+
+func TestRankEmbedScoreMatchesCosineReference(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	const dims = 128
+
+	randVec := func(scale float64) []float32 {
+		v := make([]float32, dims)
+		for i := range v {
+			v[i] = float32(rng.NormFloat64() * scale)
+		}
+		return v
+	}
+
+	base := randVec(3.5)
+	mixWithBase := func(weight, scale float64) []float32 {
+		v := randVec(1.0)
+		for i := range v {
+			v[i] = float32((weight*float64(base[i])/3.5 + (1-weight)*float64(v[i])) * scale)
+		}
+		return v
+	}
+
+	sources := []rankFeedbackSource{
+		{value: 1, createdAt: now.Add(-10 * 24 * time.Hour), vector: mixWithBase(0.95, 5.0)},
+		{value: 1, createdAt: now.Add(-45 * 24 * time.Hour), vector: mixWithBase(0.85, 0.2)},
+		{value: 1, createdAt: now.Add(2 * 24 * time.Hour), vector: mixWithBase(0.80, 10.0)},
+		{value: 1, createdAt: now.Add(-5 * 24 * time.Hour), vector: mixWithBase(0.75, 1.5)},
+		{value: -1, createdAt: now.Add(-20 * 24 * time.Hour), vector: mixWithBase(0.90, 4.0)},
+		{value: -1, createdAt: now.Add(-60 * 24 * time.Hour), vector: mixWithBase(0.70, 0.3)},
+		{value: -1, createdAt: now.Add(-15 * 24 * time.Hour), vector: randVec(1.0)},
+		{value: 1, createdAt: now.Add(-1 * 24 * time.Hour), vector: make([]float32, dims)}, // zero
+		{value: -1, createdAt: now.Add(-1 * 24 * time.Hour), vector: []float32{1, 2, 3}},  // mismatched
+		{value: 1, createdAt: now.Add(-1 * 24 * time.Hour), vector: []float32{float32(math.NaN())}},
+	}
+	nanVec := make([]float32, dims)
+	nanVec[0] = float32(math.NaN())
+	infVec := make([]float32, dims)
+	infVec[0] = float32(math.Inf(1))
+	sources = append(sources,
+		rankFeedbackSource{value: 1, createdAt: now.Add(-1 * 24 * time.Hour), vector: nanVec},
+		rankFeedbackSource{value: -1, createdAt: now.Add(-1 * 24 * time.Hour), vector: infVec},
+	)
+
+	targets := [][]float32{
+		base,
+		mixWithBase(0.92, 0.05),
+		randVec(2.0),
+	}
+	for i, target := range targets {
+		want := referenceRankEmbedScore(target, sources, now)
+		got := rankEmbedScore(target, sources, now)
+		if diff := math.Abs(got - want); diff > 1e-6 {
+			t.Errorf("target %d: rankEmbedScore = %.9f, reference = %.9f (diff %.9e > 1e-6)",
+				i, got, want, diff)
+		}
+	}
+
+	// Degenerate targets must score 0.
+	for name, target := range map[string][]float32{
+		"nil":  nil,
+		"zero": make([]float32, dims),
+		"NaN":  nanVec,
+		"Inf":  infVec,
+	} {
+		if got := rankEmbedScore(target, sources, now); got != 0 {
+			t.Errorf("%s target: rankEmbedScore = %v, want 0", name, got)
+		}
+	}
+}
+
+func TestRankerRecomputeRecentSkipsDegenerateVectors(t *testing.T) {
+	ctx := context.Background()
+	d := db.NewTestDB(t)
+	feedID := rankerTestSeedFeed(t, ctx, d, "https://example.com/deg.xml", "Degenerate Feed")
+	now := time.Now().UTC()
+
+	zeroArt := rankerTestSeedArticle(t, ctx, d, feedID, "zero", "Zero vector", now.Add(-time.Hour), false)
+	nanArt := rankerTestSeedArticle(t, ctx, d, feedID, "nan", "NaN vector", now.Add(-2*time.Hour), false)
+	infArt := rankerTestSeedArticle(t, ctx, d, feedID, "inf", "Inf vector", now.Add(-3*time.Hour), false)
+	votedBad := rankerTestSeedArticle(t, ctx, d, feedID, "voted-bad", "Voted bad", now.Add(-4*time.Hour), true)
+
+	rankerTestSeedEmbedding(t, ctx, d, zeroArt, "emb-deg", []float32{0, 0, 0, 0})
+	rankerTestSeedEmbedding(t, ctx, d, nanArt, "emb-deg", []float32{float32(math.NaN()), 1, 0, 0})
+	rankerTestSeedEmbedding(t, ctx, d, infArt, "emb-deg", []float32{float32(math.Inf(1)), 1, 0, 0})
+	rankerTestSeedEmbedding(t, ctx, d, votedBad, "emb-deg", []float32{float32(math.NaN()), 1, 0, 0})
+	rankerTestSeedFeedback(t, ctx, d, "article", votedBad, 1)
+
+	ranker := NewRanker(d, "emb-deg", -0.35)
+	if err := ranker.RecomputeRecent(ctx); err != nil {
+		t.Fatalf("RecomputeRecent: %v", err)
+	}
+	for _, id := range []int64{zeroArt, nanArt, infArt} {
+		affinity, dimmed, ok := rankerTestScore(t, ctx, d, id)
+		if !ok {
+			t.Fatalf("article %d has no score row", id)
+		}
+		if affinity != 0 || dimmed {
+			t.Errorf("article %d = (affinity=%v, dimmed=%v), want (0, false)", id, affinity, dimmed)
+		}
+	}
+}
+
+func BenchmarkRecomputeRecent(b *testing.B) {
+	const (
+		unreadCount = 4000
+		voteCount   = 500
+		dims        = 1024
+		embedModel  = "bench-model"
+	)
+
+	ctx := context.Background()
+	dbPath := filepath.Join(b.TempDir(), "bench.db")
+	d, err := db.Open(ctx, dbPath)
+	if err != nil {
+		b.Fatalf("open bench database: %v", err)
+	}
+	b.Cleanup(func() { _ = d.Close() })
+	if err := db.Migrate(ctx, d); err != nil {
+		b.Fatalf("migrate bench database: %v", err)
+	}
+
+	var feedID int64
+	if err := d.WriteQueryRow(ctx,
+		`INSERT INTO feeds (kind, url, title) VALUES ('rss', 'https://example.com/bench.xml', 'Bench Feed') RETURNING id`).Scan(&feedID); err != nil {
+		b.Fatalf("seed feed: %v", err)
+	}
+
+	rng := rand.New(rand.NewSource(42))
+	vec := make([]float32, dims)
+	fillVec := func() []byte {
+		for i := range vec {
+			vec[i] = float32(rng.NormFloat64())
+		}
+		return db.EncodeVector(vec)
+	}
+
+	now := time.Now().UTC()
+	tx, err := d.Begin(ctx)
+	if err != nil {
+		b.Fatalf("begin seed tx: %v", err)
+	}
+	artStmt, err := tx.Prepare(ctx, `
+		INSERT INTO articles (feed_id, guid, url, title, content_text, published_at, is_read)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		b.Fatalf("prepare article insert: %v", err)
+	}
+	embStmt, err := tx.Prepare(ctx, `
+		INSERT INTO article_embeddings (article_id, model, dims, embedding)
+		VALUES (?, ?, ?, ?)`)
+	if err != nil {
+		b.Fatalf("prepare embedding insert: %v", err)
+	}
+	fbStmt, err := tx.Prepare(ctx, `
+		INSERT INTO feedback (target_type, target_id, value, created_at)
+		VALUES ('article', ?, ?, ?)`)
+	if err != nil {
+		b.Fatalf("prepare feedback insert: %v", err)
+	}
+
+	for i := 0; i < unreadCount; i++ {
+		guid := fmt.Sprintf("unread-%d", i)
+		pub := db.FormatTime(now.Add(-time.Duration(i%720) * time.Minute))
+		res, err := artStmt.ExecContext(ctx, feedID, guid, "https://example.com/"+guid, guid, "body", pub, false)
+		if err != nil {
+			b.Fatalf("insert unread article %d: %v", i, err)
+		}
+		articleID, err := res.LastInsertId()
+		if err != nil {
+			b.Fatalf("unread article id %d: %v", i, err)
+		}
+		if _, err := embStmt.ExecContext(ctx, articleID, embedModel, dims, fillVec()); err != nil {
+			b.Fatalf("insert unread embedding %d: %v", i, err)
+		}
+	}
+
+	for i := 0; i < voteCount; i++ {
+		guid := fmt.Sprintf("voted-%d", i)
+		pub := db.FormatTime(now.Add(-time.Duration(i+1000) * time.Minute))
+		res, err := artStmt.ExecContext(ctx, feedID, guid, "https://example.com/"+guid, guid, "body", pub, true)
+		if err != nil {
+			b.Fatalf("insert voted article %d: %v", i, err)
+		}
+		articleID, err := res.LastInsertId()
+		if err != nil {
+			b.Fatalf("voted article id %d: %v", i, err)
+		}
+		if _, err := embStmt.ExecContext(ctx, articleID, embedModel, dims, fillVec()); err != nil {
+			b.Fatalf("insert voted embedding %d: %v", i, err)
+		}
+		val := int16(1)
+		if i%2 == 1 {
+			val = -1
+		}
+		fbAt := db.FormatTime(now.Add(-time.Duration(i%90) * 24 * time.Hour))
+		if _, err := fbStmt.ExecContext(ctx, articleID, val, fbAt); err != nil {
+			b.Fatalf("insert feedback %d: %v", i, err)
+		}
+	}
+
+	_ = artStmt.Close()
+	_ = embStmt.Close()
+	_ = fbStmt.Close()
+	if err := tx.Commit(); err != nil {
+		b.Fatalf("commit seed tx: %v", err)
+	}
+
+	ranker := NewRanker(d, embedModel, -0.35)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := ranker.RecomputeRecent(ctx); err != nil {
+			b.Fatalf("RecomputeRecent: %v", err)
+		}
 	}
 }
