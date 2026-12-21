@@ -19,6 +19,7 @@ export interface SyncStatus {
   pendingOutbox: number
   authExpired: boolean
   dataChanged: boolean
+  snapshotApplied?: boolean
   error: string | null
   updatedAt: number
 }
@@ -203,6 +204,7 @@ export async function runSyncCycle(options: RunSyncOptions): Promise<SyncStatus>
     ])
     return {
       ...partial,
+      snapshotApplied: partial.snapshotApplied ?? false,
       syncMeta,
       pendingOutbox: remaining.length,
       updatedAt: now(),
@@ -365,6 +367,7 @@ export async function runSyncCycle(options: RunSyncOptions): Promise<SyncStatus>
     syncMeta: nextMeta,
     authExpired: false,
     dataChanged,
+    snapshotApplied: true,
     error: null,
   })
 }
@@ -407,6 +410,7 @@ export class SyncCoordinator {
       pendingOutbox: 0,
       authExpired: false,
       dataChanged: false,
+      snapshotApplied: false,
       error: null,
       updatedAt: this.now(),
     }

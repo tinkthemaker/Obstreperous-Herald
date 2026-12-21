@@ -230,7 +230,7 @@ async function runBackgroundSync(): Promise<void> {
     store: offlineStore,
     warmImages: false,
   })
-  if (status.dataChanged) {
+  if (status.dataChanged || status.snapshotApplied) {
     const clients = await sw.clients.matchAll({
       type: 'window',
       includeUncontrolled: true,

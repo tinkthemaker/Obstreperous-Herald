@@ -422,4 +422,104 @@ describe('service worker security hygiene', () => {
     expect(fake.dumpStore('articles').map((row) => row.id)).toEqual([41])
     expect(postMessage).toHaveBeenCalledWith({ type: 'SYNC_COMPLETE' })
   })
+
+  it('stores sidebar updates and notifies clients on a sidebar-only delta sync', async () => {
+    const now = Date.now()
+    const prevCursor = new Date(now - 60_000).toISOString()
+    const nextCursor = new Date(now).toISOString()
+    const updatedSidebar = {
+      all_unread: 0,
+      saved_count: 0,
+      saved_total: 0,
+      topics: [],
+      feeds: [],
+      categories: [],
+    }
+    const fake = createFakeIndexedDB({
+      meta: [
+        {
+          key: 'sync_meta',
+          value: {
+            cursor: prevCursor,
+            lastSyncedAt: prevCursor,
+            articleCount: 1,
+            clusterCount: 0,
+            schemaVersion: 2,
+          },
+          updatedAt: now - 60_000,
+        },
+        {
+          key: 'sidebar',
+          value: {
+            all_unread: 0,
+            saved_count: 0,
+            saved_total: 0,
+            topics: [],
+            feeds: [
+              {
+                id: 12,
+                title: 'Empty Feed',
+                url: 'https://example.com/empty.xml',
+                site_url: 'https://example.com',
+                kind: 'rss',
+                unread_count: 0,
+              },
+            ],
+            categories: [],
+          },
+          updatedAt: now - 60_000,
+        },
+      ],
+      articles: [
+        {
+          id: 1,
+          article: {
+            id: 1,
+            feed_id: 1,
+            feed_title: 'Kept Feed',
+            guid: 'guid-1',
+            url: 'https://example.com/1',
+            title: 'Kept article',
+            published_at: prevCursor,
+            fetched_at: prevCursor,
+            is_read: true,
+            is_saved: false,
+            is_dimmed: false,
+            affinity_score: 0,
+            feedback_value: 0,
+            topics: [],
+          },
+          cachedAt: now - 60_000,
+        },
+      ],
+    })
+    const postMessage = vi.fn()
+    const network = vi.fn(async (input: string) => {
+      expect(input).toBe(`/api/sync?since=${encodeURIComponent(prevCursor)}`)
+      return new Response(
+        JSON.stringify({
+          server_time: nextCursor,
+          full: false,
+          sidebar: updatedSidebar,
+          active_cluster_ids: [],
+          clusters: [],
+          articles: [],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    })
+
+    const runSync = workerSync('https://edition.test', network, fake.indexedDB, postMessage)
+    await runSync('edition-sync-outbox')
+
+    expect(network).toHaveBeenCalledTimes(1)
+    expect(fake.dumpStore('meta').find((row) => row.key === 'sidebar')?.value).toEqual(updatedSidebar)
+    expect(fake.dumpStore('meta').find((row) => row.key === 'sync_meta')?.value).toMatchObject({
+      cursor: nextCursor,
+      articleCount: 1,
+      clusterCount: 0,
+      schemaVersion: 2,
+    })
+    expect(postMessage).toHaveBeenCalledWith({ type: 'SYNC_COMPLETE' })
+  })
 })
