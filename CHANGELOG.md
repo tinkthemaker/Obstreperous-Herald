@@ -16,6 +16,7 @@ All notable user-facing changes to Edition are documented here. **Settings -> Re
 ### Fixed
 - **Lost work during AI outages:** Edition used to give up on an article after about 15 seconds of AI provider trouble and never grouped it into stories or topics. It now keeps trying for up to 7 days, including when a key is rejected or a quota runs out, and retries right away after a restart.
 - **Recovery after server upgrades:** If a tab stays open across an Edition upgrade and tries to open a dialog whose script was replaced, Edition now shows a **Reload** prompt with a **Close** button instead of a blank screen.
+- **Deleted saved articles lingering in background sync:** The service worker now builds from the shared offline sync modules instead of a hand-maintained copy, so background and periodic sync remove deleted saved articles from offline storage just like foreground sync does.
 
 ## 2026-12-19: v2026.12.19 - Agent CLI, Hybrid Search, Retention Cleanup, OIDC, Pluggable AI, and Image Viewer
 
