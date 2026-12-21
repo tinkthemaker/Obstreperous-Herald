@@ -12,8 +12,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -85,6 +87,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return runRecluster(args[1:], stdout, stderr)
 	case "embed-backfill":
 		return runEmbedBackfill(args[1:], stdout, stderr)
+	case "retry-jobs":
+		return runRetryJobs(args[1:], stdout, stderr)
 	case "prune":
 		return runPrune(args[1:], stdout, stderr)
 	case "reset-password":
@@ -545,6 +549,59 @@ func runClusterEval(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "report: %s\n", summary.ReportMDPath)
 	fmt.Fprintf(stdout, "html report: %s\n", summary.ReportHTMLPath)
+	return 0
+}
+
+// runRetryJobs gives failed background jobs a fresh start.
+func runRetryJobs(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("retry-jobs", flag.ContinueOnError)
+	kind := fs.String("kind", "", "only retry failed jobs of this kind, such as story_cluster")
+	dryRun := fs.Bool("dry-run", false, "report failed jobs without retrying them")
+	if code, ok := parseFlags(fs, args, stderr); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "edition retry-jobs: unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(stderr, "edition retry-jobs: load config: %v\n", err)
+		return 1
+	}
+	ctx := context.Background()
+	d, err := openDatabase(ctx, cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "edition retry-jobs: %v\n", err)
+		return 1
+	}
+	defer d.Close()
+
+	counts, err := jobs.NewQueue(d).RetryFailed(ctx, *kind, *dryRun)
+	if err != nil {
+		fmt.Fprintf(stderr, "edition retry-jobs: %v\n", err)
+		return 1
+	}
+	if len(counts) == 0 {
+		fmt.Fprintln(stdout, "No failed jobs to retry.")
+		return 0
+	}
+	var total int64
+	for _, count := range counts {
+		total += count
+	}
+	verb, noun := "Retrying", "jobs"
+	if *dryRun {
+		verb = "Would retry"
+	}
+	if total == 1 {
+		noun = "job"
+	}
+	fmt.Fprintf(stdout, "%s %d failed %s:\n", verb, total, noun)
+	for _, jobKind := range slices.Sorted(maps.Keys(counts)) {
+		fmt.Fprintf(stdout, "  %s: %d\n", jobKind, counts[jobKind])
+	}
 	return 0
 }
 

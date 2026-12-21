@@ -178,19 +178,34 @@ func (s *EditionService) RequestRefresh(ctx context.Context) (string, error) {
 	if generating {
 		return "already_running", nil
 	}
+	// A job waiting out a provider outage runs now instead of being duplicated.
+	now := db.Now()
+	res, err := s.db.Exec(ctx, `
+		UPDATE jobs SET run_after = ? WHERE kind = ? AND status = 'pending' AND run_after > ?`,
+		now, jobs.KindEditionGenerate, now)
+	if err != nil {
+		return "", fmt.Errorf("run delayed edition generation: %w", err)
+	}
+	if resumed, err := res.RowsAffected(); err != nil {
+		return "", fmt.Errorf("run delayed edition generation: %w", err)
+	} else if resumed > 0 {
+		return "queued", nil
+	}
 	if err := s.queue.Enqueue(ctx, jobs.KindEditionGenerate, "", struct{}{}); err != nil {
 		return "", fmt.Errorf("enqueue edition generation: %w", err)
 	}
 	return "queued", nil
 }
 
+// editionGenerating reports whether a generation job is running or about to
+// run. A job waiting for a later retry does not count.
 func (s *EditionService) editionGenerating(ctx context.Context) (bool, error) {
 	var generating bool
 	if err := s.db.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM jobs
-			WHERE kind = ? AND status IN ('pending', 'running')
-		)`, jobs.KindEditionGenerate).Scan(&generating); err != nil {
+			WHERE kind = ? AND (status = 'running' OR (status = 'pending' AND run_after <= ?))
+		)`, jobs.KindEditionGenerate, db.Now()).Scan(&generating); err != nil {
 		return false, fmt.Errorf("check edition generation job: %w", err)
 	}
 	return generating, nil

@@ -11,6 +11,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
@@ -18,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/obra/edition/internal/model"
 )
 
 const (
@@ -102,6 +105,9 @@ func (c *Client) do(ctx context.Context, path string, payload any) ([]byte, erro
 		}
 
 		apiErr := c.apiError(url, status, respBody)
+		if isTransientStatus(status) {
+			apiErr = &model.TransientError{Err: apiErr}
+		}
 		if !isRetryableStatus(status) || isQuotaExhausted(status, respBody) {
 			return nil, apiErr
 		}
@@ -157,15 +163,24 @@ func (c *Client) send(ctx context.Context, url string, body []byte) (int, http.H
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return 0, nil, nil, c.errorf("POST %s: %w", url, err)
+		return 0, nil, nil, transportError(ctx, c.errorf("POST %s: %w", url, err))
 	}
 	defer resp.Body.Close()
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return 0, nil, nil, c.errorf("read POST %s response: %w", url, err)
+		return 0, nil, nil, transportError(ctx, c.errorf("read POST %s response: %w", url, err))
 	}
 	return resp.StatusCode, resp.Header, respBody, nil
+}
+
+// transportError marks a connection failure or timeout as transient. A canceled
+// caller is not a provider failure, so its error is returned unchanged.
+func transportError(ctx context.Context, err error) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return err
+	}
+	return &model.TransientError{Err: err}
 }
 
 // apiError describes a failed response. Access and plan failures name their
@@ -194,6 +209,24 @@ func isQuotaExhausted(status int, body []byte) bool {
 	return strings.Contains(msg, "usage limit") || strings.Contains(msg, "quota")
 }
 
+// isTransientStatus reports whether a job that failed with status is worth
+// retrying for days. Access and plan errors count because an operator can fix
+// them, for example by replacing a rotated key.
+func isTransientStatus(status int) bool {
+	switch status {
+	case http.StatusUnauthorized,
+		http.StatusPaymentRequired,
+		http.StatusForbidden,
+		http.StatusRequestTimeout,
+		http.StatusTooManyRequests:
+		return true
+	default:
+		return status >= http.StatusInternalServerError
+	}
+}
+
+// isRetryableStatus reports whether the client itself retries status within
+// one call.
 func isRetryableStatus(status int) bool {
 	switch status {
 	case http.StatusTooManyRequests,

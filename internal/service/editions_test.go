@@ -282,3 +282,31 @@ func TestEditionServiceLatestEnrichmentListAndRefreshDedupe(t *testing.T) {
 		t.Fatalf("GetLatest after topic delete = %+v, want the historical edition", resp)
 	}
 }
+
+// A generation job waiting out a provider outage must not make Refresh a no-op
+// or show the edition as generating until the next retry.
+func TestRequestRefreshRunsDelayedEditionNow(t *testing.T) {
+	ctx := context.Background()
+	d := db.NewTestDB(t)
+	s := service.NewEditionService(d, jobs.NewQueue(d), true)
+	if _, err := d.Exec(ctx, `INSERT INTO jobs (kind, payload, transient_attempts, run_after) VALUES (?, '{}', 9, ?)`,
+		jobs.KindEditionGenerate, db.FormatTime(time.Now().Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	if resp, err := s.GetLatest(ctx); err != nil || resp.Generating {
+		t.Fatalf("GetLatest = %+v, %v; want not generating while the job is delayed", resp, err)
+	}
+	if status, err := s.RequestRefresh(ctx); err != nil || status != "queued" {
+		t.Fatalf("RequestRefresh = %q, %v; want queued", status, err)
+	}
+	var total, due int
+	if err := d.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE run_after <= ?) FROM jobs`, db.Now()).Scan(&total, &due); err != nil {
+		t.Fatal(err)
+	}
+	if total != 1 || due != 1 {
+		t.Fatalf("jobs = %d with %d due, want the one delayed job made due", total, due)
+	}
+	if status, err := s.RequestRefresh(ctx); err != nil || status != "already_running" {
+		t.Fatalf("second RequestRefresh = %q, %v; want already_running", status, err)
+	}
+}
