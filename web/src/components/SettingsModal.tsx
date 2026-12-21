@@ -17,7 +17,7 @@ import type {
   SocialSourcesResponse,
   UpdateSocialSourceInput,
 } from '../api/types'
-import type { ReleaseNoteEntry } from '../lib/changelog'
+import { RELEASE_NOTES, type ReleaseNoteEntry } from '../lib/changelog'
 import { APP_VERSION_TAG } from '../lib/version'
 import type {
   CardViewPreference,
@@ -331,7 +331,7 @@ export function SettingsModal({
   onChangePassword,
   onLogout,
   onLogoutAll,
-  releaseNotes,
+  releaseNotes = RELEASE_NOTES,
 }: SettingsModalProps): JSX.Element | null {
   const hasFeedsTab = Boolean(
     onDiscover && onCreateFeed && onUpdateFeed && onDeleteFeed && onImportOPML,
