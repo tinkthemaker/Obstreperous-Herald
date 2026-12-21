@@ -266,7 +266,7 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 		"bluesky":  blueskyConnector,
 		"jsonfeed": jsonFeedConnector,
 		"feedback": feedbackConnector,
-	}, queue, aiReady)
+	}, queue, aiReady).WithEmbedModel(cfg.EmbedModel)
 	socialClusterer := clustering.NewSocialClusterer(d, embedder, decider, promptService, clustering.SocialClusterConfig{
 		EmbedModel:   cfg.EmbedModel,
 		DeciderModel: cfg.DeciderModel,
