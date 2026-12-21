@@ -1641,3 +1641,37 @@ func TestPollerAtomNonASCIILegacyGUIDPreservesExistingArticle(t *testing.T) {
 		t.Errorf("is_read = %v, is_saved = %v; want both true", isRead, isSaved)
 	}
 }
+
+// Two entries can share a link while having different IDs, for example an
+// article and a later update to it. Only RSS 1.0 entries ever used the link as
+// their ID, so other feeds must keep both.
+func TestPollerKeepsNewEntryThatLinksToAnOlderEntry(t *testing.T) {
+	d := db.NewTestDB(t)
+	ctx := context.Background()
+
+	const original = `<item><title>Original</title><link>https://news.example/story</link><guid>https://news.example/story</guid><description>First version.</description></item>`
+	const followUp = `<item><title>Follow-up</title><link>https://news.example/story</link><guid isPermaLink="false">https://news.example/story#update-1</guid><description>New details.</description></item>`
+	items := original
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+		fmt.Fprint(w, `<?xml version="1.0"?><rss version="2.0"><channel><title>News</title><link>https://news.example/</link><description>d</description>`+items+`</channel></rss>`)
+	}))
+	defer srv.Close()
+
+	var feedID int64
+	if err := d.WriteQueryRow(ctx,
+		`INSERT INTO feeds (kind, url, title) VALUES ('rss', ?, 'News') RETURNING id`, srv.URL+"/rss.xml",
+	).Scan(&feedID); err != nil {
+		t.Fatalf("insert feed: %v", err)
+	}
+	poller := NewPoller(d, srv.Client(), &pollerTestEnqueuer{}, 1)
+	for _, next := range []string{original, followUp + original} {
+		items = next
+		if err := poller.PollFeedNow(ctx, feedID); err != nil {
+			t.Fatalf("PollFeedNow: %v", err)
+		}
+	}
+	if got := pollerTestCountArticles(t, d, feedID); got != 2 {
+		t.Fatalf("article count = %d, want 2: the follow-up was dropped", got)
+	}
+}
