@@ -71,15 +71,50 @@ func CosineSimilarity(a, b []float32) float64 {
 	return sim
 }
 
-// NormalizeVector returns an L2-normalized copy of vec. Empty vectors and
-// zero-norm vectors return nil.
+// DotProduct returns the dot product of a and b using float32 accumulation.
+// It returns 0 for empty or mismatched vectors and whenever the result is NaN
+// or infinite. Callers that want cosine similarity should normalize both
+// vectors once with NormalizeVector.
+func DotProduct(a, b []float32) float64 {
+	n := len(a)
+	if n == 0 || n != len(b) {
+		return 0
+	}
+	_ = b[n-1]
+	var s0, s1, s2, s3 float32
+	i := 0
+	for ; i <= n-4; i += 4 {
+		x := a[i : i+4 : i+4]
+		y := b[i : i+4 : i+4]
+		s0 += x[0] * y[0]
+		s1 += x[1] * y[1]
+		s2 += x[2] * y[2]
+		s3 += x[3] * y[3]
+	}
+	sum := (s0 + s1) + (s2 + s3)
+	for ; i < n; i++ {
+		sum += a[i] * b[i]
+	}
+	res := float64(sum)
+	if math.IsNaN(res) || math.IsInf(res, 0) {
+		return 0
+	}
+	return res
+}
+
+// NormalizeVector returns an L2-normalized copy of vec. Empty vectors,
+// zero-norm vectors, and vectors containing NaN or Inf return nil.
 func NormalizeVector(vec []float32) []float32 {
 	if len(vec) == 0 {
 		return nil
 	}
 	var sum float64
 	for _, f := range vec {
-		sum += float64(f) * float64(f)
+		x := float64(f)
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return nil
+		}
+		sum += x * x
 	}
 	norm := math.Sqrt(sum)
 	if norm == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) {

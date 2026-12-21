@@ -1158,6 +1158,70 @@ func TestCosineSimilarityRejectsNonFiniteValues(t *testing.T) {
 	}
 }
 
+func TestNormalizeVectorAndDotProductEdgeCasesAndAccuracy(t *testing.T) {
+	nan := float32(math.NaN())
+	posInf := float32(math.Inf(1))
+	negInf := float32(math.Inf(-1))
+
+	for _, tc := range []struct {
+		name string
+		vec  []float32
+	}{
+		{"nil", nil},
+		{"empty", []float32{}},
+		{"zero", []float32{0, 0, 0}},
+		{"NaN", []float32{1, nan, 2}},
+		{"+Inf", []float32{1, posInf, 2}},
+		{"-Inf", []float32{1, negInf, 2}},
+	} {
+		if got := db.NormalizeVector(tc.vec); got != nil {
+			t.Errorf("NormalizeVector(%s) = %v, want nil", tc.name, got)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		a, b []float32
+	}{
+		{"both nil", nil, nil},
+		{"both empty", []float32{}, []float32{}},
+		{"mismatched length", []float32{1, 2}, []float32{1, 2, 3}},
+		{"zero vector", []float32{0, 0}, []float32{1, 2}},
+		{"NaN in a", []float32{nan, 1}, []float32{1, 1}},
+		{"NaN in b", []float32{1, 1}, []float32{1, nan}},
+		{"+Inf in a", []float32{posInf, 1}, []float32{1, 1}},
+		{"-Inf in b", []float32{1, 1}, []float32{negInf, 1}},
+		{"NaN times zero", []float32{nan, 1}, []float32{0, 1}},
+		{"Inf times zero", []float32{posInf, 1}, []float32{0, 1}},
+		{"Inf minus Inf", []float32{posInf, negInf}, []float32{1, 1}},
+		{"float32 overflow", []float32{math.MaxFloat32}, []float32{math.MaxFloat32}},
+	} {
+		got := db.DotProduct(tc.a, tc.b)
+		if math.IsNaN(got) || math.IsInf(got, 0) || got != 0 {
+			t.Errorf("DotProduct(%s) = %v, want 0", tc.name, got)
+		}
+	}
+
+	rng := rand.New(rand.NewSource(99))
+	const dims = 1024
+	for trial := 0; trial < 50; trial++ {
+		scaleA := math.Pow(10, rng.Float64()*4-2)
+		scaleB := math.Pow(10, rng.Float64()*4-2)
+		a := make([]float32, dims)
+		b := make([]float32, dims)
+		for i := 0; i < dims; i++ {
+			a[i] = float32(rng.NormFloat64() * scaleA)
+			b[i] = float32(rng.NormFloat64() * scaleB)
+		}
+		want := db.CosineSimilarity(a, b)
+		got := db.DotProduct(db.NormalizeVector(a), db.NormalizeVector(b))
+		if diff := math.Abs(got - want); diff > 1e-6 {
+			t.Errorf("trial %d: normalized DotProduct = %.9f, CosineSimilarity = %.9f (diff %.9e > 1e-6)",
+				trial, got, want, diff)
+		}
+	}
+}
+
 func TestVectorIndexDegenerateQueryNeverReturnsNaN(t *testing.T) {
 	ctx, cancel := testContext(t)
 	defer cancel()

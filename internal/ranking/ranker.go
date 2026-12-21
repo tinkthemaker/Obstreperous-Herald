@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"sort"
 	"time"
 
 	"github.com/obra/edition/internal/db"
@@ -15,6 +14,7 @@ import (
 const (
 	rankRecentWindow            = 30 * 24 * time.Hour
 	rankSimilarityFloor         = 0.55
+	rankApproxMargin            = 1e-4
 	rankTopFeedbackSources      = 3
 	rankFeedbackHalfLifeDays    = 90.0
 	rankTopicWeight             = 0.55
@@ -68,10 +68,17 @@ type rankArticleState struct {
 	followedSharers   int
 }
 
+type rankVector struct {
+	raw  []float32
+	norm []float32
+}
+
 type rankFeedbackSource struct {
-	value     int16
-	createdAt time.Time
-	vector    []float32
+	value       int16
+	createdAt   time.Time
+	raw         []float32
+	vector      []float32
+	decayWeight float64
 }
 
 type rankCandidate struct {
@@ -142,6 +149,9 @@ func (r *Ranker) RecomputeRecent(ctx context.Context) error {
 	}
 
 	now := time.Now().UTC()
+	for i := range sources {
+		sources[i].decayWeight = rankFeedbackDecayWeight(sources[i].createdAt, now)
+	}
 	rows := make([]rankScoreRow, 0, len(targets))
 	for _, target := range targets {
 		explicit, hasExplicit := int16(0), false
@@ -160,7 +170,7 @@ func (r *Ranker) RecomputeRecent(ctx context.Context) error {
 			dimmed = explicit == -1 || affinity <= r.dimThreshold
 		} else {
 			topicScore := topicScores[target.id]
-			embedScore := rankEmbedScore(embeddings[target.id], sources, now)
+			embedScore := rankEmbedScoreNormalized(embeddings[target.id], sources)
 			affinity = rankClamp(rankTopicWeight*topicScore + rankEmbedWeight*embedScore)
 			dimmed = affinity <= r.dimThreshold
 		}
@@ -320,7 +330,7 @@ func (r *Ranker) loadTopicScores(ctx context.Context, articleIDs []int64) (map[i
 	return scores, nil
 }
 
-func (r *Ranker) loadArticleEmbeddings(ctx context.Context, articleIDs []int64) (map[int64][]float32, error) {
+func (r *Ranker) loadArticleEmbeddings(ctx context.Context, articleIDs []int64) (map[int64]rankVector, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT article_id, embedding
 		FROM article_embeddings
@@ -331,7 +341,7 @@ func (r *Ranker) loadArticleEmbeddings(ctx context.Context, articleIDs []int64) 
 	}
 	defer rows.Close()
 
-	vectors := make(map[int64][]float32, len(articleIDs))
+	vectors := make(map[int64]rankVector, len(articleIDs))
 	for rows.Next() {
 		var articleID int64
 		var blob []byte
@@ -342,7 +352,9 @@ func (r *Ranker) loadArticleEmbeddings(ctx context.Context, articleIDs []int64) 
 		if err != nil {
 			return nil, fmt.Errorf("rank: decode article embedding %d: %w", articleID, err)
 		}
-		vectors[articleID] = vector
+		if normalized := db.NormalizeVector(vector); normalized != nil {
+			vectors[articleID] = rankVector{raw: vector, norm: normalized}
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("rank: read article embeddings: %w", err)
@@ -369,10 +381,15 @@ func (r *Ranker) loadFeedbackSources(ctx context.Context) ([]rankFeedbackSource,
 			rows.Close()
 			return nil, fmt.Errorf("rank: scan article feedback vector: %w", err)
 		}
-		source.vector, err = db.DecodeVector(blob)
+		vector, err := db.DecodeVector(blob)
 		if err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("rank: decode article feedback vector: %w", err)
+		}
+		source.raw = vector
+		source.vector = db.NormalizeVector(vector)
+		if source.vector == nil {
+			continue
 		}
 		sources = append(sources, source)
 	}
@@ -400,9 +417,14 @@ func (r *Ranker) loadFeedbackSources(ctx context.Context) ([]rankFeedbackSource,
 		if err := rows.Scan(&source.value, db.ScanTime(&source.createdAt), &blob); err != nil {
 			return nil, fmt.Errorf("rank: scan cluster feedback vector: %w", err)
 		}
-		source.vector, err = db.DecodeVector(blob)
+		vector, err := db.DecodeVector(blob)
 		if err != nil {
 			return nil, fmt.Errorf("rank: decode cluster feedback vector: %w", err)
+		}
+		source.raw = vector
+		source.vector = db.NormalizeVector(vector)
+		if source.vector == nil {
+			continue
 		}
 		sources = append(sources, source)
 	}
@@ -443,54 +465,105 @@ func (r *Ranker) upsertScores(ctx context.Context, rows []rankScoreRow) error {
 	return nil
 }
 
-func rankEmbedScore(target []float32, sources []rankFeedbackSource, now time.Time) float64 {
-	if len(target) == 0 {
-		return 0
-	}
-
-	var positive, negative []rankCandidate
-	for _, source := range sources {
-		if len(source.vector) != len(target) {
-			continue
-		}
-		sim := db.CosineSimilarity(target, source.vector)
-		if sim < rankSimilarityFloor {
-			continue
-		}
-		ageDays := now.Sub(source.createdAt).Hours() / 24
-		if ageDays < 0 {
-			ageDays = 0
-		}
-		candidate := rankCandidate{
-			sim:          sim,
-			contribution: sim * math.Exp(-ageDays/rankFeedbackHalfLifeDays),
-		}
-		if source.value > 0 {
-			positive = append(positive, candidate)
-		} else {
-			negative = append(negative, candidate)
-		}
-	}
-
-	sort.Slice(positive, func(i, j int) bool { return positive[i].sim > positive[j].sim })
-	sort.Slice(negative, func(i, j int) bool { return negative[i].sim > negative[j].sim })
-
-	return rankMeanTop(positive) - rankMeanTop(negative)
+type rankTopK struct {
+	items [rankTopFeedbackSources]rankCandidate
+	n     int
 }
 
-func rankMeanTop(candidates []rankCandidate) float64 {
-	n := len(candidates)
-	if n > rankTopFeedbackSources {
-		n = rankTopFeedbackSources
+func (t *rankTopK) add(c rankCandidate) {
+	if t.n == rankTopFeedbackSources && c.sim <= t.items[rankTopFeedbackSources-1].sim {
+		return
 	}
-	if n == 0 {
+	i := t.n
+	if i == rankTopFeedbackSources {
+		i = rankTopFeedbackSources - 1
+	} else {
+		t.n++
+	}
+	for i > 0 && c.sim > t.items[i-1].sim {
+		t.items[i] = t.items[i-1]
+		i--
+	}
+	t.items[i] = c
+}
+
+func (t *rankTopK) mean() float64 {
+	if t.n == 0 {
 		return 0
 	}
 	sum := 0.0
-	for i := 0; i < n; i++ {
-		sum += candidates[i].contribution
+	for i := 0; i < t.n; i++ {
+		sum += t.items[i].contribution
 	}
-	return sum / float64(n)
+	return sum / float64(t.n)
+}
+
+func rankFeedbackDecayWeight(createdAt, now time.Time) float64 {
+	ageDays := now.Sub(createdAt).Hours() / 24
+	if ageDays < 0 {
+		ageDays = 0
+	}
+	return math.Exp(-ageDays / rankFeedbackHalfLifeDays)
+}
+
+func rankEmbedScore(target []float32, sources []rankFeedbackSource, now time.Time) float64 {
+	normTarget := db.NormalizeVector(target)
+	if len(normTarget) == 0 {
+		return 0
+	}
+	normSources := make([]rankFeedbackSource, 0, len(sources))
+	for _, source := range sources {
+		raw := source.raw
+		if raw == nil {
+			raw = source.vector
+		}
+		normVec := db.NormalizeVector(raw)
+		if normVec == nil {
+			continue
+		}
+		normSources = append(normSources, rankFeedbackSource{
+			value:       source.value,
+			createdAt:   source.createdAt,
+			raw:         raw,
+			vector:      normVec,
+			decayWeight: rankFeedbackDecayWeight(source.createdAt, now),
+		})
+	}
+	return rankEmbedScoreNormalized(rankVector{raw: target, norm: normTarget}, normSources)
+}
+
+func rankEmbedScoreNormalized(target rankVector, sources []rankFeedbackSource) float64 {
+	if len(target.norm) == 0 {
+		return 0
+	}
+
+	var positive, negative rankTopK
+	for _, source := range sources {
+		if len(source.vector) != len(target.norm) {
+			continue
+		}
+		approx := db.DotProduct(target.norm, source.vector)
+		if approx < rankSimilarityFloor-rankApproxMargin {
+			continue
+		}
+		bucket := &negative
+		if source.value > 0 {
+			bucket = &positive
+		}
+		if bucket.n == rankTopFeedbackSources && approx < bucket.items[rankTopFeedbackSources-1].sim-rankApproxMargin {
+			continue
+		}
+		sim := db.CosineSimilarity(target.raw, source.raw)
+		if sim < rankSimilarityFloor {
+			continue
+		}
+		bucket.add(rankCandidate{
+			sim:          sim,
+			contribution: sim * source.decayWeight,
+		})
+	}
+
+	return positive.mean() - negative.mean()
 }
 
 func rankClamp(value float64) float64 {
