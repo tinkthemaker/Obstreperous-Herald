@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import type { JSX } from 'react'
 import { apiClient } from './api/client'
 import type { Article, StreamItem, StreamScope } from './api/types'
+import { ChunkErrorBoundary } from './components/ChunkErrorBoundary'
 import { DeviceApproveScreen } from './components/DeviceApproveScreen'
 import { FrontPage } from './components/FrontPage'
 import {
@@ -18,12 +19,11 @@ import { MobileTabBar } from './components/MobileTabBar'
 import { PasskeyPromptModal } from './components/PasskeyPromptModal'
 import { QuickSwitcher } from './components/QuickSwitcher'
 import { SaveUrlBar } from './components/SaveUrlBar'
-import { SettingsModal, type SettingsTab } from './components/SettingsModal'
+import type { SettingsTab } from './components/SettingsModal'
 import { SetupScreen } from './components/SetupScreen'
 import { ShortcutsModal } from './components/ShortcutsModal'
 import { Sidebar } from './components/Sidebar'
 import { StreamList } from './components/StreamList'
-import { TopicManagerModal } from './components/TopicManagerModal'
 import { useDuoCoverGutter, type DuoGutterSide } from './hooks/useDuoCoverGutter'
 import { useInfiniteScroll } from './hooks/useInfiniteScroll'
 import { focusKey, useKeyboardNav } from './hooks/useKeyboardNav'
@@ -31,7 +31,6 @@ import type { FocusTarget } from './hooks/useKeyboardNav'
 import { usePullToRefresh } from './hooks/usePullToRefresh'
 import { useScrollAutoRead } from './hooks/useScrollAutoRead'
 import { useSwipeTriage } from './hooks/useSwipeTriage'
-import { RELEASE_NOTES } from './lib/changelog'
 import {
   areSourcesCollapsedByDefault,
   isCompactCardView,
@@ -43,6 +42,42 @@ import { useThemeSync } from './lib/theme'
 import { safeExternalUrl } from './lib/url'
 import { useReaderStore } from './state/readerStore'
 import type { ReaderStore } from './state/readerStore'
+
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((module) => ({
+    default: module.SettingsModal,
+  })),
+)
+const TopicManagerModal = lazy(() =>
+  import('./components/TopicManagerModal').then((module) => ({
+    default: module.TopicManagerModal,
+  })),
+)
+
+function ModalLoadingFallback({
+  label,
+  onClose,
+}: {
+  label: string
+  onClose: () => void
+}): JSX.Element {
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-scrim safe-modal-backdrop backdrop-blur-[2px]"
+      aria-busy="true"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <div
+        role="status"
+        className="rounded-xl border border-border bg-canvas px-5 py-3 text-sm text-muted shadow-lg"
+      >
+        {label}
+      </div>
+    </div>
+  )
+}
 
 function streamTitle(store: ReaderStore): string {
   if (store.scope === 'frontpage') {
@@ -1932,111 +1967,145 @@ function Reader({
           )
         }}
       />
-      <TopicManagerModal
-        open={topicManagerOpen}
-        topics={store.sidebar?.topics ?? []}
-        initialEditTopicId={editTopicId}
-        onClose={() => {
-          setTopicManagerOpen(false)
-          setEditTopicId(null)
-        }}
-        onCreateTopic={async (input) => {
-          await apiClient.createTopic(input)
-          await store.refreshSidebar()
-        }}
-        onUpdateTopic={async (id, patch) => {
-          await apiClient.updateTopic(id, patch)
-          await store.refreshSidebar()
-        }}
-        onDeleteTopic={deleteTopicById}
-        onPreviewTopic={apiClient.previewTopic}
-      />
+      {topicManagerOpen ? (
+        <ChunkErrorBoundary
+          label="Manage topics"
+          onClose={() => {
+            setTopicManagerOpen(false)
+            setEditTopicId(null)
+          }}
+        >
+          <Suspense
+            fallback={
+              <ModalLoadingFallback
+                label="Loading topics..."
+                onClose={() => {
+                  setTopicManagerOpen(false)
+                  setEditTopicId(null)
+                }}
+              />
+            }
+          >
+            <TopicManagerModal
+              open={topicManagerOpen}
+              topics={store.sidebar?.topics ?? []}
+              initialEditTopicId={editTopicId}
+              onClose={() => {
+                setTopicManagerOpen(false)
+                setEditTopicId(null)
+              }}
+              onCreateTopic={async (input) => {
+                await apiClient.createTopic(input)
+                await store.refreshSidebar()
+              }}
+              onUpdateTopic={async (id, patch) => {
+                await apiClient.updateTopic(id, patch)
+                await store.refreshSidebar()
+              }}
+              onDeleteTopic={deleteTopicById}
+              onPreviewTopic={apiClient.previewTopic}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
+      ) : null}
 
-      <SettingsModal
-        open={settingsOpen}
-        settings={settings}
-        onChange={updateSettings}
-        onReset={resetSettings}
-        onClose={closeSettings}
-        isOffline={store.isOffline}
-        initialTab={settingsInitialTab}
-        initialEditFeedId={settingsEditFeedId}
-        initialAddFeedOpen={settingsAddFeedOpen}
-        feeds={store.sidebar?.feeds ?? []}
-        categories={store.sidebar?.categories ?? []}
-        exportOPMLUrl={apiClient.exportOPMLUrl}
-        onDiscover={apiClient.discoverFeeds}
-        onCreateFeed={async (input) => {
-          await apiClient.createFeed(input)
-          await store.refreshSidebar()
-        }}
-        onUpdateFeed={async (id, patch) => {
-          await apiClient.updateFeed(id, patch)
-          await store.refreshSidebar()
-        }}
-        onDeleteFeed={deleteFeedById}
-        onImportOPML={async (file) => {
-          await apiClient.importOPML(file)
-          await store.refreshSidebar()
-        }}
-        onLoadSocialSources={apiClient.listSocialSources}
-        onConnectFeedback={async (input) => {
-          const source = await apiClient.connectFeedback(input)
-          await Promise.all([store.refreshSidebar(), store.refresh()])
-          return source
-        }}
-        onConnectBluesky={async (input) => {
-          const source = await apiClient.connectBluesky(input)
-          await Promise.all([store.refreshSidebar(), store.refresh()])
-          return source
-        }}
-        onConnectJSONFeed={async (input) => {
-          const source = await apiClient.connectJSONFeed(input)
-          await Promise.all([store.refreshSidebar(), store.refresh()])
-          return source
-        }}
-        onUpdateSocialSource={async (id, patch) => {
-          const source = await apiClient.updateSocialSource(id, patch)
-          await Promise.all([store.refreshSidebar(), store.refresh()])
-          return source
-        }}
-        onDisconnectSocialSource={async (id) => {
-          await apiClient.disconnectSocialSource(id)
-          await store.refreshSidebar()
-          if (store.scope === 'social' || isActiveSocialFeed) selectScope('all', null)
-          else await store.refresh()
-        }}
-        onSyncSocialSource={async (id) => {
-          await apiClient.syncSocialSource(id)
-          await Promise.all([store.refreshSidebar(), store.refresh()])
-        }}
-        onSetSocialAccountMuted={async (id, muted) => {
-          const account = await apiClient.setSocialAccountMuted(id, muted)
-          await store.refresh()
-          return account
-        }}
-        auth={store.auth}
-        onLoadPrompts={apiClient.getPrompts}
-        onSavePrompt={apiClient.updatePrompt}
-        onResetPrompt={apiClient.resetPrompt}
-        onLoadTokens={() => apiClient.listTokens()}
-        onCreateToken={(name) => apiClient.createToken(name)}
-        onDeleteToken={(id) => apiClient.deleteToken(id)}
-        onLoadPasskeys={accountEnabled ? apiClient.listPasskeys : undefined}
-        onRegisterPasskey={accountEnabled ? store.registerPasskey : undefined}
-        onDeletePasskey={
-          accountEnabled
-            ? async (id) => {
-                await apiClient.deletePasskey(id)
-                await store.refreshAuth()
+      {settingsOpen ? (
+        <ChunkErrorBoundary label="Settings" onClose={closeSettings}>
+          <Suspense
+            fallback={
+              <ModalLoadingFallback
+                label="Loading Settings..."
+                onClose={closeSettings}
+              />
+            }
+          >
+            <SettingsModal
+              open={settingsOpen}
+              settings={settings}
+              onChange={updateSettings}
+              onReset={resetSettings}
+              onClose={closeSettings}
+              isOffline={store.isOffline}
+              initialTab={settingsInitialTab}
+              initialEditFeedId={settingsEditFeedId}
+              initialAddFeedOpen={settingsAddFeedOpen}
+              feeds={store.sidebar?.feeds ?? []}
+              categories={store.sidebar?.categories ?? []}
+              exportOPMLUrl={apiClient.exportOPMLUrl}
+              onDiscover={apiClient.discoverFeeds}
+              onCreateFeed={async (input) => {
+                await apiClient.createFeed(input)
+                await store.refreshSidebar()
+              }}
+              onUpdateFeed={async (id, patch) => {
+                await apiClient.updateFeed(id, patch)
+                await store.refreshSidebar()
+              }}
+              onDeleteFeed={deleteFeedById}
+              onImportOPML={async (file) => {
+                await apiClient.importOPML(file)
+                await store.refreshSidebar()
+              }}
+              onLoadSocialSources={apiClient.listSocialSources}
+              onConnectFeedback={async (input) => {
+                const source = await apiClient.connectFeedback(input)
+                await Promise.all([store.refreshSidebar(), store.refresh()])
+                return source
+              }}
+              onConnectBluesky={async (input) => {
+                const source = await apiClient.connectBluesky(input)
+                await Promise.all([store.refreshSidebar(), store.refresh()])
+                return source
+              }}
+              onConnectJSONFeed={async (input) => {
+                const source = await apiClient.connectJSONFeed(input)
+                await Promise.all([store.refreshSidebar(), store.refresh()])
+                return source
+              }}
+              onUpdateSocialSource={async (id, patch) => {
+                const source = await apiClient.updateSocialSource(id, patch)
+                await Promise.all([store.refreshSidebar(), store.refresh()])
+                return source
+              }}
+              onDisconnectSocialSource={async (id) => {
+                await apiClient.disconnectSocialSource(id)
+                await store.refreshSidebar()
+                if (store.scope === 'social' || isActiveSocialFeed) selectScope('all', null)
+                else await store.refresh()
+              }}
+              onSyncSocialSource={async (id) => {
+                await apiClient.syncSocialSource(id)
+                await Promise.all([store.refreshSidebar(), store.refresh()])
+              }}
+              onSetSocialAccountMuted={async (id, muted) => {
+                const account = await apiClient.setSocialAccountMuted(id, muted)
+                await store.refresh()
+                return account
+              }}
+              auth={store.auth}
+              onLoadPrompts={apiClient.getPrompts}
+              onSavePrompt={apiClient.updatePrompt}
+              onResetPrompt={apiClient.resetPrompt}
+              onLoadTokens={() => apiClient.listTokens()}
+              onCreateToken={(name) => apiClient.createToken(name)}
+              onDeleteToken={(id) => apiClient.deleteToken(id)}
+              onLoadPasskeys={accountEnabled ? apiClient.listPasskeys : undefined}
+              onRegisterPasskey={accountEnabled ? store.registerPasskey : undefined}
+              onDeletePasskey={
+                accountEnabled
+                  ? async (id) => {
+                      await apiClient.deletePasskey(id)
+                      await store.refreshAuth()
+                    }
+                  : undefined
               }
-            : undefined
-        }
-        onChangePassword={accountEnabled ? apiClient.changePassword : undefined}
-        onLogout={accountEnabled ? store.logout : undefined}
-        onLogoutAll={accountEnabled ? store.logoutAll : undefined}
-        releaseNotes={RELEASE_NOTES}
-      />
+              onChangePassword={accountEnabled ? apiClient.changePassword : undefined}
+              onLogout={accountEnabled ? store.logout : undefined}
+              onLogoutAll={accountEnabled ? store.logoutAll : undefined}
+            />
+          </Suspense>
+        </ChunkErrorBoundary>
+      ) : null}
 
       <PasskeyPromptModal
         open={store.offerPasskeyEnrollment}

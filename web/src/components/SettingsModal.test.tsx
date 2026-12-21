@@ -453,7 +453,7 @@ describe('SettingsModal', () => {
   })
 
   it('hides the section tabs when no prompt callbacks are provided', () => {
-    renderModal()
+    renderModal({ releaseNotes: [] })
 
     expect(screen.queryByRole('tablist')).not.toBeInTheDocument()
     expect(
@@ -1059,7 +1059,7 @@ async function openCaptureTab(user: ReturnType<typeof userEvent.setup>) {
 describe('SettingsModal Capture tab', () => {
   it('shows Reading, Prompts, and Capture tabs and cycles with wrapping arrow keys', async () => {
     const user = userEvent.setup()
-    renderPromptModal({ ...tokenCallbacks() })
+    renderPromptModal({ ...tokenCallbacks(), releaseNotes: [] })
     const tablist = screen.getByRole('tablist', { name: 'Settings sections' })
     const tabs = within(tablist).getAllByRole('tab')
 
@@ -1096,7 +1096,7 @@ describe('SettingsModal Capture tab', () => {
   })
 
   it('shows only Reading and Capture tabs when only token callbacks are provided', () => {
-    renderCaptureModal()
+    renderCaptureModal({ releaseNotes: [] })
     const tablist = screen.getByRole('tablist', { name: 'Settings sections' })
 
     expect(
@@ -1411,7 +1411,7 @@ describe('SettingsModal Account tab', () => {
 
   it('shows all four tabs on one nowrap row and cycles them with wrapping arrow keys', async () => {
     const user = userEvent.setup()
-    renderPromptModal({ ...tokenCallbacks(), ...accountCallbacks() })
+    renderPromptModal({ ...tokenCallbacks(), ...accountCallbacks(), releaseNotes: [] })
     const tablist = screen.getByRole('tablist', { name: 'Settings sections' })
     const tabs = within(tablist).getAllByRole('tab')
 
@@ -1452,7 +1452,7 @@ describe('SettingsModal Account tab', () => {
   })
 
   it('hides the Account tab when no account callbacks are provided', () => {
-    renderCaptureModal()
+    renderCaptureModal({ releaseNotes: [] })
     const tablist = screen.getByRole('tablist', { name: 'Settings sections' })
 
     expect(
@@ -1901,12 +1901,14 @@ describe('SettingsModal Releases tab', () => {
     expect(screen.queryByText(/Connect to the server/)).not.toBeInTheDocument()
   })
 
-  it('hides the Releases tab when release notes are omitted', () => {
+  it('defaults to the bundled release notes when releaseNotes is omitted', async () => {
+    const user = userEvent.setup()
     renderPromptModal()
 
-    expect(
-      screen.queryByRole('tab', { name: 'Releases' }),
-    ).not.toBeInTheDocument()
+    const releasesTab = screen.getByRole('tab', { name: 'Releases' })
+    expect(releasesTab).toBeInTheDocument()
+    await user.click(releasesTab)
+    expect(screen.getByRole('heading', { name: 'Release notes' })).toBeInTheDocument()
   })
 
   it('hides the Releases tab when release notes are empty', () => {
