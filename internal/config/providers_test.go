@@ -176,13 +176,47 @@ func TestLocalOllamaEmbeddingsNeedNoKeyButOtherRolesStillDo(t *testing.T) {
 	}
 }
 
+func TestOpenAIRoles(t *testing.T) {
+	clearEnv(t)
+	// Keys for other providers must never reach an openai endpoint.
+	t.Setenv("LUNAROUTE_API_KEY", "luna-key")
+	t.Setenv("OLLAMA_API_KEY", "ollama-key")
+	for _, role := range []string{"EMBED", "DECIDER", "LLM"} {
+		t.Setenv("EDITION_"+role+"_PROVIDER", "OpenAI")
+		t.Setenv("EDITION_"+role+"_BASE_URL", "https://ai.example.test/v1/")
+		t.Setenv("EDITION_"+role+"_MODEL", "vendor/model")
+	}
+	t.Setenv("EDITION_LLM_API_KEY", "llm-key")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.AIReady() {
+		t.Fatalf("AIReady() = false; missing %v", cfg.MissingAIRoles())
+	}
+	want := config.AIEndpoint{Provider: "openai", BaseURL: "https://ai.example.test/v1"}
+	if cfg.EmbedEndpoint != want || cfg.DeciderEndpoint != want {
+		t.Errorf("EmbedEndpoint, DeciderEndpoint = %+v, %+v; want %+v with no inherited key", cfg.EmbedEndpoint, cfg.DeciderEndpoint, want)
+	}
+	if want.APIKey = "llm-key"; cfg.LLMEndpoint != want {
+		t.Errorf("LLMEndpoint = %+v, want %+v", cfg.LLMEndpoint, want)
+	}
+	if cfg.EmbedModel != "vendor/model" {
+		t.Errorf("EmbedModel = %q, want the name unchanged so existing vectors stay usable", cfg.EmbedModel)
+	}
+}
+
 func TestInvalidProviderSettings(t *testing.T) {
 	cases := []struct {
 		name string
 		env  map[string]string
 		want string
 	}{
-		{"unknown provider", map[string]string{"EDITION_LLM_PROVIDER": "openai"}, `EDITION_LLM_PROVIDER: unknown provider "openai"`},
+		{"unknown provider", map[string]string{"EDITION_LLM_PROVIDER": "acme"}, `EDITION_LLM_PROVIDER: unknown provider "acme" (want "lunaroute", "ollama", or "openai")`},
+		{"openai without model", map[string]string{"EDITION_LLM_PROVIDER": "openai", "EDITION_LLM_BASE_URL": "https://ai.example.test/v1"}, "EDITION_LLM_MODEL is required"},
+		{"openai without base URL", map[string]string{"EDITION_LLM_PROVIDER": "openai", "EDITION_LLM_MODEL": "m"}, "EDITION_LLM_BASE_URL is required"},
+		{"openai with relative base URL", map[string]string{"EDITION_LLM_PROVIDER": "openai", "EDITION_LLM_MODEL": "m", "EDITION_LLM_BASE_URL": "localhost:1234/v1"}, "is not an absolute URL"},
 		{"ollama without model", map[string]string{"EDITION_DECIDER_PROVIDER": "ollama"}, "EDITION_DECIDER_MODEL is required"},
 		{"relative base URL", map[string]string{"EDITION_EMBED_PROVIDER": "ollama", "EDITION_EMBED_MODEL": "m", "EDITION_EMBED_BASE_URL": "localhost:11434"}, "is not an absolute URL"},
 		{"cloud without key", map[string]string{"EDITION_LLM_PROVIDER": "ollama", "EDITION_LLM_MODEL": "glm-5.3-flash", "EDITION_LLM_BASE_URL": "https://ollama.com/v1"}, "EDITION_LLM_API_KEY or OLLAMA_API_KEY is required"},

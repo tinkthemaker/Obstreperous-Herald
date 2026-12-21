@@ -5,6 +5,7 @@ All notable user-facing changes to Edition are documented here. **Settings -> Re
 ## 2026-12-21: Background Work Survives AI Outages
 
 ### Added
+- **Use almost any AI service:** Set a role's provider to `openai` to use any service or local server that offers `/chat/completions`, such as OpenRouter, OpenAI, LM Studio, or llama.cpp. It works for story decisions, summaries, and embeddings, and each role can use a different one. See `docs/ai-providers.md` for setup and how chat models compare with a dedicated decision model.
 - **`edition retry-jobs`:** Gives background jobs that failed for good a fresh start, so articles left ungrouped by an earlier AI outage can be grouped. Use `--kind` to pick one kind of job and `--dry-run` to only count them.
 - **Content-Security-Policy headers:** Edition now sends a `Content-Security-Policy` header on the app shell (`index.html`, `/`, and client-side routes) and on the service worker (`/sw.js`). Inline scripts are blocked except for the SHA-256 hash of Edition's own pre-paint theme script, computed from the served `index.html` at startup, while keeping Google Fonts, feed images, and offline sync working.
 

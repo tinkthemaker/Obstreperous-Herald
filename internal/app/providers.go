@@ -12,7 +12,8 @@ import (
 
 // ollamaMaxConcurrent bounds in-flight requests per Ollama role so a local
 // server on a small host is not flooded and hosted plans stay inside their
-// concurrency limits.
+// concurrency limits. OpenAI-compatible roles on plain HTTP, which are almost
+// always local servers, use the same bound.
 const ollamaMaxConcurrent = 2
 
 // AIClients holds the client for each AI role.
@@ -31,20 +32,41 @@ func NewAIClients(cfg config.Config, httpClient *http.Client) AIClients {
 	if embed.Provider == config.ProviderOllama {
 		embedder = ollamaEmbedder{inner: embedder}
 	}
-	return AIClients{
+	clients := AIClients{
 		Embedder: embedder,
 		Decider:  newRoleClient(decider, httpClient),
 		LLM:      newRoleClient(llm, httpClient),
 	}
+	if decider.Provider == config.ProviderOpenAI {
+		clients.Decider = lunaroute.NewChatClient(newRoleClient(decider, httpClient))
+	}
+	if llm.Provider == config.ProviderOpenAI {
+		clients.LLM = lunaroute.NewChatClient(newRoleClient(llm, httpClient))
+	}
+	return clients
 }
 
 func newRoleClient(endpoint config.AIEndpoint, httpClient *http.Client) *lunaroute.Client {
 	client := lunaroute.NewClient(endpoint.BaseURL, endpoint.APIKey, httpClient)
-	if endpoint.Provider == config.ProviderOllama {
-		client.SetMaxConcurrent(ollamaMaxConcurrent)
-		client.SetProviderLabel(config.ProviderOllama)
+	if endpoint.Provider == config.ProviderOllama || endpoint.Provider == config.ProviderOpenAI {
+		client.SetProviderLabel(endpoint.Provider)
+	}
+	if limit := maxConcurrentRequests(endpoint); limit > 0 {
+		client.SetMaxConcurrent(limit)
 	}
 	return client
+}
+
+// maxConcurrentRequests returns the in-flight request limit for endpoint, or 0
+// for the client's default.
+func maxConcurrentRequests(endpoint config.AIEndpoint) int {
+	switch {
+	case endpoint.Provider == config.ProviderOllama,
+		endpoint.Provider == config.ProviderOpenAI && strings.HasPrefix(strings.ToLower(endpoint.BaseURL), "http://"):
+		return ollamaMaxConcurrent
+	default:
+		return 0
+	}
 }
 
 // ollamaEmbedder strips the storage namespace from the model name before

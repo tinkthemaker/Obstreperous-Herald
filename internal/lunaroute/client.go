@@ -1,7 +1,8 @@
 // Package lunaroute provides a typed HTTP client for the LunaRoute AI gateway
 // and for other providers that speak the same request shapes, such as Ollama.
 //
-// The client speaks the /embeddings, /systemone, and /responses endpoints. It
+// The client speaks the /embeddings, /systemone, and /responses endpoints, and
+// ChatClient adds /chat/completions for general OpenAI-compatible servers. It
 // retries transient rate-limit and upstream failures, fails fast on quota
 // exhaustion and access errors, and bounds the number of concurrently
 // in-flight HTTP requests per client.

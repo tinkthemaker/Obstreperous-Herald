@@ -127,8 +127,8 @@ See [`.env.example`](.env.example) for the complete list. Key environment variab
 | `EDITION_EMBED_MODEL` | `emb-qwen3` | Embedding model for vectors |
 | `EDITION_DECIDER_MODEL` | `pplx-decider-v1.3` | Decision model (`djev`, `pplx-decider-v1.3`, or `clairic-flash`) |
 | `EDITION_LLM_MODEL` | `deepseek-4.1-flash-background` | Full LLM for briefings, editions, and topic naming |
-| `EDITION_EMBED_PROVIDER` / `EDITION_DECIDER_PROVIDER` / `EDITION_LLM_PROVIDER` | `lunaroute` | Provider for each AI role: `lunaroute` or `ollama`. See [AI providers](docs/ai-providers.md) |
-| `EDITION_{EMBED,DECIDER,LLM}_BASE_URL` / `_API_KEY` | *(LunaRoute values)* | Per-role endpoint and key. Ollama roles default to `http://localhost:11434/v1`; `OLLAMA_API_KEY` applies only to `https://` endpoints |
+| `EDITION_EMBED_PROVIDER` / `EDITION_DECIDER_PROVIDER` / `EDITION_LLM_PROVIDER` | `lunaroute` | Provider for each AI role: `lunaroute`, `ollama`, or `openai` (any service with `/chat/completions`). See [AI providers](docs/ai-providers.md) |
+| `EDITION_{EMBED,DECIDER,LLM}_BASE_URL` / `_API_KEY` | *(LunaRoute values)* | Per-role endpoint and key. Ollama roles default to `http://localhost:11434/v1`; `OLLAMA_API_KEY` applies only to `https://` endpoints. `openai` roles need a base URL and take only their own key |
 | `EDITION_ALLOW_PRIVATE_FEEDS` | `false` | Allow feed fetches that resolve to private or loopback IP addresses (local testing only) |
 | `EDITION_POLLER_WORKERS` | `8` | Concurrent feed poll workers |
 | `EDITION_CLUSTER_WINDOW_DAYS` | `30` | Lookback window in days for automatic topic discovery |
