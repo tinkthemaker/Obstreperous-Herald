@@ -343,8 +343,12 @@ func loadAIEndpoint(cfg Config, role string) (AIEndpoint, error) {
 				return AIEndpoint{}, fmt.Errorf("%s%s is required when %sPROVIDER is %q", prefix, name, prefix, provider)
 			}
 		}
-		if parsed, err := url.Parse(endpoint.BaseURL); err != nil || parsed.Host == "" {
+		parsed, err := url.Parse(endpoint.BaseURL)
+		if err != nil || parsed.Host == "" {
 			return AIEndpoint{}, fmt.Errorf("%sBASE_URL %q is not an absolute URL", prefix, endpoint.BaseURL)
+		}
+		if parsed.RawQuery != "" {
+			return AIEndpoint{}, fmt.Errorf("%sBASE_URL must not contain a query, because request paths are added to the end", prefix)
 		}
 	default:
 		return AIEndpoint{}, fmt.Errorf("%sPROVIDER: unknown provider %q (want %q, %q, or %q)", prefix, provider, ProviderLunaRoute, ProviderOllama, ProviderOpenAI)

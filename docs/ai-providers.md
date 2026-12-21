@@ -70,6 +70,8 @@ EDITION_DECIDER_MODEL=qwen3.5-9b
 
 The API key is optional because most local servers need none. Edition never sends `LUNAROUTE_API_KEY` or `OLLAMA_API_KEY` to an `openai` endpoint, so a hosted service needs `EDITION_<ROLE>_API_KEY`.
 
+Two limits: the base URL cannot contain a query string, so Azure's older `?api-version=` addresses do not work, and the model's chat template must accept a system message, which Gemma 2's default template does not.
+
 ### Choosing a model for decisions
 
 A System One model such as Jev or Clef is trained to return probabilities, and it is the better choice for decisions when you can use one. A chat model is asked to estimate the same probabilities, so results depend heavily on the model.

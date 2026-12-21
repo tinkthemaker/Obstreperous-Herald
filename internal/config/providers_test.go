@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -207,6 +208,20 @@ func TestOpenAIRoles(t *testing.T) {
 	}
 }
 
+// Compose must pass an unset model through as empty. Filling in LunaRoute's
+// default would hide a missing model from the required-model checks.
+func TestComposeLeavesUnsetModelsEmpty(t *testing.T) {
+	compose, err := os.ReadFile("../../compose.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range []string{"EMBED", "DECIDER", "LLM"} {
+		if want := "${EDITION_" + role + "_MODEL:-}"; !strings.Contains(string(compose), want) {
+			t.Errorf("compose.yaml does not contain %s", want)
+		}
+	}
+}
+
 func TestInvalidProviderSettings(t *testing.T) {
 	cases := []struct {
 		name string
@@ -216,6 +231,7 @@ func TestInvalidProviderSettings(t *testing.T) {
 		{"unknown provider", map[string]string{"EDITION_LLM_PROVIDER": "acme"}, `EDITION_LLM_PROVIDER: unknown provider "acme" (want "lunaroute", "ollama", or "openai")`},
 		{"openai without model", map[string]string{"EDITION_LLM_PROVIDER": "openai", "EDITION_LLM_BASE_URL": "https://ai.example.test/v1"}, "EDITION_LLM_MODEL is required"},
 		{"openai without base URL", map[string]string{"EDITION_LLM_PROVIDER": "openai", "EDITION_LLM_MODEL": "m"}, "EDITION_LLM_BASE_URL is required"},
+		{"openai base URL with a query", map[string]string{"EDITION_LLM_PROVIDER": "openai", "EDITION_LLM_MODEL": "m", "EDITION_LLM_BASE_URL": "https://ai.example.test/v1?api-version=1"}, "must not contain a query"},
 		{"openai with relative base URL", map[string]string{"EDITION_LLM_PROVIDER": "openai", "EDITION_LLM_MODEL": "m", "EDITION_LLM_BASE_URL": "localhost:1234/v1"}, "is not an absolute URL"},
 		{"ollama without model", map[string]string{"EDITION_DECIDER_PROVIDER": "ollama"}, "EDITION_DECIDER_MODEL is required"},
 		{"relative base URL", map[string]string{"EDITION_EMBED_PROVIDER": "ollama", "EDITION_EMBED_MODEL": "m", "EDITION_EMBED_BASE_URL": "localhost:11434"}, "is not an absolute URL"},
