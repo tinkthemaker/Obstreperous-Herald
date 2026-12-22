@@ -21,6 +21,7 @@ All notable user-facing changes to Edition are documented here. **Settings -> Re
 - **Recovery after server upgrades:** If a tab stays open across an Edition upgrade and tries to open a dialog whose script was replaced, Edition now shows a **Reload** prompt with a **Close** button instead of a blank screen.
 - **Deleted saved articles lingering in background sync:** The service worker now builds from the shared offline sync modules instead of a hand-maintained copy, so background and periodic sync remove deleted saved articles from offline storage just like foreground sync does.
 - **Contained background panics:** Unexpected panics in a background job handler or feed poll no longer crash the server. Affected jobs record a failure and stop after 5 attempts (including jobs interrupted by a process crash on restart), and panicking feeds back off normally while other feeds keep updating.
+- **Duplicate or missing articles after the feed library update:** Some RSS entries with no ID or link of their own (only an `atom:link`) came back as new unread copies, losing their read and saved state. A new RSS entry whose ID differed from an older one only by URL escaping could also be skipped. Edition now matches each entry to its old ID only in the ways the previous feed library actually produced it.
 
 ## 2026-12-19: v2026.12.19 - Agent CLI, Hybrid Search, Retention Cleanup, OIDC, Pluggable AI, and Image Viewer
 
