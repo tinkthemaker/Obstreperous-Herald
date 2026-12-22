@@ -250,15 +250,21 @@ func TestStartupSchedulersDoNotReviveCrashLoopingJobs(t *testing.T) {
 		t.Fatalf("initial enqueueEditionGeneration: %v", err)
 	}
 
-	if _, err := d.Exec(ctx, `UPDATE jobs SET status = 'running', attempts = 4`); err != nil {
+	if _, err := d.Exec(ctx, `UPDATE jobs SET attempts = 4`); err != nil {
 		t.Fatalf("seed crash-looping jobs: %v", err)
 	}
-	recovered, err := application.Queue.RecoverStaleRunning(ctx)
-	if err != nil {
-		t.Fatalf("RecoverStaleRunning: %v", err)
-	}
-	if recovered != 2 {
-		t.Fatalf("RecoverStaleRunning = %d, want 2", recovered)
+	// Each job kills the process while running alone, so each crash is charged.
+	for _, kind := range []string{jobs.KindRetentionPrune, jobs.KindEditionGenerate} {
+		if _, err := d.Exec(ctx, `UPDATE jobs SET status = 'running' WHERE kind = ?`, kind); err != nil {
+			t.Fatalf("mark %s running: %v", kind, err)
+		}
+		recovered, err := application.Queue.RecoverStaleRunning(ctx)
+		if err != nil {
+			t.Fatalf("RecoverStaleRunning: %v", err)
+		}
+		if recovered != 1 {
+			t.Fatalf("RecoverStaleRunning = %d, want 1", recovered)
+		}
 	}
 
 	// Re-offer the same dedupe bucket, as a server restart would.

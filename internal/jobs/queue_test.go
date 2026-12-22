@@ -572,87 +572,105 @@ func TestRecoverStaleRunningResetsStrandedJobs(t *testing.T) {
 	}
 }
 
-// TestRecoverStaleRunningDeadLettersAtMaxAttempts proves repeated crashes that
-// recover() cannot catch (such as OOM or SIGKILL) still count toward the retry
-// limit and dead-letter a job at attempt 5.
+// TestRecoverStaleRunningDeadLettersAtMaxAttempts proves a job that was
+// running alone when the process died, as after an OOM kill or SIGKILL that
+// recover() cannot catch, has the crash counted as an attempt and is
+// dead-lettered at attempt 5.
 func TestRecoverStaleRunningDeadLettersAtMaxAttempts(t *testing.T) {
-	d := db.NewTestDB(t)
-	q := NewQueue(d)
-	ctx := testContext(t)
-
-	for _, key := range []string{"recover-retry", "recover-dead-empty", "recover-dead-existing"} {
-		mustEnqueue(t, q, ctx, KindHydrate, key, queueTestPayload{Label: key})
-	}
-	if _, err := d.Exec(ctx, `
-		UPDATE jobs SET status = 'running', attempts = 3, last_error = NULL
-		WHERE dedupe_key = 'recover-retry'`); err != nil {
-		t.Fatalf("seed retry job: %v", err)
-	}
-	if _, err := d.Exec(ctx, `
-		UPDATE jobs SET status = 'running', attempts = 4, last_error = ''
-		WHERE dedupe_key = 'recover-dead-empty'`); err != nil {
-		t.Fatalf("seed dead-letter empty error job: %v", err)
-	}
-	if _, err := d.Exec(ctx, `
-		UPDATE jobs SET status = 'running', attempts = 4, last_error = 'prior crash detail'
-		WHERE dedupe_key = 'recover-dead-existing'`); err != nil {
-		t.Fatalf("seed dead-letter existing error job: %v", err)
-	}
-
-	recovered, err := q.RecoverStaleRunning(ctx)
-	if err != nil {
-		t.Fatalf("RecoverStaleRunning: %v", err)
-	}
-	if recovered != 3 {
-		t.Fatalf("RecoverStaleRunning = %d, want 3", recovered)
-	}
-
 	cases := []struct {
-		key          string
+		name         string
+		attempts     int
+		lastError    any
 		wantStatus   string
 		wantAttempts int
 		wantError    string
 	}{
-		{key: "recover-retry", wantStatus: "pending", wantAttempts: 4, wantError: ""},
-		{key: "recover-dead-empty", wantStatus: "failed", wantAttempts: 5, wantError: "job interrupted while running"},
-		{key: "recover-dead-existing", wantStatus: "failed", wantAttempts: 5, wantError: "prior crash detail"},
+		{name: "retry", attempts: 3, lastError: nil, wantStatus: "pending", wantAttempts: 4, wantError: ""},
+		{name: "dead-empty", attempts: 4, lastError: "", wantStatus: "failed", wantAttempts: 5, wantError: "job interrupted while running"},
+		{name: "dead-existing", attempts: 4, lastError: "prior crash detail", wantStatus: "failed", wantAttempts: 5, wantError: "prior crash detail"},
 	}
 	for _, tc := range cases {
-		var (
-			status    string
-			attempts  int
-			lastError string
-		)
-		if err := d.QueryRow(ctx, `
-			SELECT status, attempts, COALESCE(last_error, '') FROM jobs WHERE dedupe_key = ?`, tc.key,
-		).Scan(&status, &attempts, &lastError); err != nil {
-			t.Fatalf("read %s: %v", tc.key, err)
-		}
-		if status != tc.wantStatus || attempts != tc.wantAttempts || lastError != tc.wantError {
-			t.Errorf("%s = (status=%q, attempts=%d, last_error=%q), want (%q, %d, %q)",
-				tc.key, status, attempts, lastError, tc.wantStatus, tc.wantAttempts, tc.wantError)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			d := db.NewTestDB(t)
+			q := NewQueue(d)
+			ctx := testContext(t)
+
+			mustEnqueue(t, q, ctx, KindHydrate, "recover-"+tc.name, queueTestPayload{Label: tc.name})
+			if _, err := d.Exec(ctx, `
+				UPDATE jobs SET status = 'running', attempts = ?, last_error = ?`, tc.attempts, tc.lastError); err != nil {
+				t.Fatalf("seed running job: %v", err)
+			}
+
+			recovered, err := q.RecoverStaleRunning(ctx)
+			if err != nil {
+				t.Fatalf("RecoverStaleRunning: %v", err)
+			}
+			if recovered != 1 {
+				t.Fatalf("RecoverStaleRunning = %d, want 1", recovered)
+			}
+
+			var (
+				status    string
+				attempts  int
+				lastError string
+			)
+			if err := d.QueryRow(ctx, `
+				SELECT status, attempts, COALESCE(last_error, '') FROM jobs`,
+			).Scan(&status, &attempts, &lastError); err != nil {
+				t.Fatalf("read job: %v", err)
+			}
+			if status != tc.wantStatus || attempts != tc.wantAttempts || lastError != tc.wantError {
+				t.Errorf("job = (status=%q, attempts=%d, last_error=%q), want (%q, %d, %q)",
+					status, attempts, lastError, tc.wantStatus, tc.wantAttempts, tc.wantError)
+			}
+		})
 	}
 }
 
-// TestRecoverStaleRunningStaggersBatchToIsolateCrashLoop proves that when
-// multiple jobs are stranded in 'running', staggering their run_after isolates
-// a crash-looping lower-ID job so it dead-letters without exhausting healthy
-// siblings' attempts.
-func TestRecoverStaleRunningStaggersBatchToIsolateCrashLoop(t *testing.T) {
+// TestRecoverStaleRunningDoesNotChargeSeveralJobs proves that when several
+// jobs were running at the crash, none is charged an attempt, because the
+// healthy ones cannot be told apart from the one that killed the process.
+func TestRecoverStaleRunningDoesNotChargeSeveralJobs(t *testing.T) {
 	d := db.NewTestDB(t)
 	q := NewQueue(d)
 	ctx := testContext(t)
 
-	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
-	q.now = func() time.Time { return now }
+	for _, key := range []string{"several-a", "several-b"} {
+		mustEnqueue(t, q, ctx, KindHydrate, key, queueTestPayload{Label: key})
+	}
+	if _, err := d.Exec(ctx, `UPDATE jobs SET status = 'running', attempts = 4`); err != nil {
+		t.Fatalf("seed running jobs: %v", err)
+	}
+
+	recovered, requeued, err := q.recoverStale(ctx)
+	if err != nil {
+		t.Fatalf("recoverStale: %v", err)
+	}
+	if recovered != 2 || len(requeued) != 2 {
+		t.Fatalf("recoverStale = (%d, %v), want 2 recovered and 2 requeued", recovered, requeued)
+	}
+
+	var pendingAtFour int
+	if err := d.QueryRow(ctx, `
+		SELECT count(*) FROM jobs WHERE status = 'pending' AND attempts = 4 AND run_after <= ?`, db.Now(),
+	).Scan(&pendingAtFour); err != nil {
+		t.Fatalf("count requeued jobs: %v", err)
+	}
+	if pendingAtFour != 2 {
+		t.Fatalf("runnable pending jobs still at 4 attempts = %d, want 2", pendingAtFour)
+	}
+}
+
+// TestRecoverStaleRunningIsolatesCrashLoop proves a job that kills the process
+// every time it runs is dead-lettered after 5 crashes while a healthy job that
+// was running beside it at the first crash keeps all of its attempts.
+func TestRecoverStaleRunningIsolatesCrashLoop(t *testing.T) {
+	d := db.NewTestDB(t)
+	q := NewQueue(d)
+	ctx := testContext(t)
 
 	mustEnqueue(t, q, ctx, KindHydrate, "crash-fatal", queueTestPayload{Label: "fatal"})
 	mustEnqueue(t, q, ctx, KindHydrate, "crash-healthy", queueTestPayload{Label: "healthy"})
-
-	if _, err := d.Exec(ctx, `UPDATE jobs SET status = 'running'`); err != nil {
-		t.Fatalf("seed running jobs: %v", err)
-	}
 
 	var fatalID, healthyID int64
 	if err := d.QueryRow(ctx, `SELECT id FROM jobs WHERE dedupe_key = 'crash-fatal'`).Scan(&fatalID); err != nil {
@@ -661,66 +679,54 @@ func TestRecoverStaleRunningStaggersBatchToIsolateCrashLoop(t *testing.T) {
 	if err := d.QueryRow(ctx, `SELECT id FROM jobs WHERE dedupe_key = 'crash-healthy'`).Scan(&healthyID); err != nil {
 		t.Fatalf("read healthy id: %v", err)
 	}
-	if fatalID >= healthyID {
-		t.Fatalf("expected fatalID (%d) < healthyID (%d)", fatalID, healthyID)
+
+	// The first crash happens while both jobs are running.
+	if _, err := d.Exec(ctx, `UPDATE jobs SET status = 'running'`); err != nil {
+		t.Fatalf("seed running jobs: %v", err)
+	}
+	_, requeued, err := q.recoverStale(ctx)
+	if err != nil {
+		t.Fatalf("first recoverStale: %v", err)
+	}
+	if len(requeued) != 2 || requeued[0] != fatalID || requeued[1] != healthyID {
+		t.Fatalf("first recoverStale requeued %v, want [%d %d]", requeued, fatalID, healthyID)
 	}
 
-	// Simulate 5 crashes of the fatal job, advancing 5s per restart (within the
-	// 30s stagger window separating the healthy sibling).
+	// Each restart runs the recovered jobs one at a time, so the fatal job is
+	// the only one running when the process dies again.
 	for crash := 1; crash <= maxAttempts; crash++ {
-		if crash > 1 {
-			now = now.Add(5 * time.Second)
-		}
-		recovered, err := q.RecoverStaleRunning(ctx)
+		job, ok, err := q.claimID(ctx, fatalID)
 		if err != nil {
-			t.Fatalf("crash %d RecoverStaleRunning: %v", crash, err)
+			t.Fatalf("crash %d claimID: %v", crash, err)
 		}
-		wantRecovered := int64(1)
-		if crash == 1 {
-			wantRecovered = 2
+		if !ok || job.id != fatalID {
+			t.Fatalf("crash %d claimID = (%d, %v), want fatal job %d", crash, job.id, ok, fatalID)
 		}
-		if recovered != wantRecovered {
-			t.Fatalf("crash %d RecoverStaleRunning = %d, want %d", crash, recovered, wantRecovered)
+		recovered, _, err := q.recoverStale(ctx)
+		if err != nil {
+			t.Fatalf("crash %d recoverStale: %v", crash, err)
 		}
-
-		if crash < maxAttempts {
-			job, ok, err := q.claim(ctx)
-			if err != nil {
-				t.Fatalf("crash %d claim: %v", crash, err)
-			}
-			if !ok {
-				t.Fatalf("crash %d claim = false, want fatal job claimed", crash)
-			}
-			if job.id != fatalID {
-				t.Fatalf("crash %d claimed job %d, want fatal job %d", crash, job.id, fatalID)
-			}
+		if recovered != 1 {
+			t.Fatalf("crash %d recoverStale = %d, want 1", crash, recovered)
 		}
 	}
 
 	var (
-		fatalStatus     string
-		fatalAttempts   int
-		fatalLastError  string
-		healthyStatus   string
-		healthyAttempts int
+		status    string
+		attempts  int
+		lastError string
 	)
 	if err := d.QueryRow(ctx, `
 		SELECT status, attempts, COALESCE(last_error, '') FROM jobs WHERE id = ?`, fatalID,
-	).Scan(&fatalStatus, &fatalAttempts, &fatalLastError); err != nil {
+	).Scan(&status, &attempts, &lastError); err != nil {
 		t.Fatalf("read fatal job: %v", err)
 	}
-	if fatalStatus != "failed" || fatalAttempts != maxAttempts || fatalLastError != "job interrupted while running" {
+	if status != "failed" || attempts != maxAttempts || lastError != "job interrupted while running" {
 		t.Fatalf("fatal job = (status=%q, attempts=%d, last_error=%q), want (\"failed\", %d, \"job interrupted while running\")",
-			fatalStatus, fatalAttempts, fatalLastError, maxAttempts)
+			status, attempts, lastError, maxAttempts)
 	}
-
-	if err := d.QueryRow(ctx, `
-		SELECT status, attempts FROM jobs WHERE id = ?`, healthyID,
-	).Scan(&healthyStatus, &healthyAttempts); err != nil {
-		t.Fatalf("read healthy job: %v", err)
-	}
-	if healthyStatus != "pending" || healthyAttempts != 1 {
-		t.Fatalf("healthy job = (status=%q, attempts=%d), want (\"pending\", 1)", healthyStatus, healthyAttempts)
+	if _, ok, err := q.claimID(ctx, fatalID); err != nil || ok {
+		t.Fatalf("claimID on dead-lettered job = (%v, %v), want not claimed", ok, err)
 	}
 
 	var ranHealthy atomic.Bool
@@ -735,32 +741,93 @@ func TestRecoverStaleRunningStaggersBatchToIsolateCrashLoop(t *testing.T) {
 		ranHealthy.Store(true)
 		return nil
 	})
-
-	// Still inside the stagger window: nothing runs yet.
 	ran, err := q.RunOnce(ctx)
 	if err != nil {
-		t.Fatalf("RunOnce inside stagger window: %v", err)
-	}
-	if ran {
-		t.Fatal("RunOnce ran healthy job before its staggered run_after")
-	}
-
-	// Once the staggered run_after arrives, the healthy sibling succeeds.
-	now = time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC).Add(staleRecoveryStagger)
-	ran, err = q.RunOnce(ctx)
-	if err != nil {
-		t.Fatalf("RunOnce after stagger window: %v", err)
+		t.Fatalf("RunOnce: %v", err)
 	}
 	if !ran || !ranHealthy.Load() {
-		t.Fatalf("expected healthy job to run and succeed (ran=%v, ranHealthy=%v)", ran, ranHealthy.Load())
+		t.Fatalf("expected healthy job to run (ran=%v, ranHealthy=%v)", ran, ranHealthy.Load())
 	}
-	if err := d.QueryRow(ctx, `
-		SELECT status, attempts FROM jobs WHERE id = ?`, healthyID,
-	).Scan(&healthyStatus, &healthyAttempts); err != nil {
-		t.Fatalf("read completed healthy job: %v", err)
+	if err := d.QueryRow(ctx, `SELECT status, attempts FROM jobs WHERE id = ?`, healthyID).Scan(&status, &attempts); err != nil {
+		t.Fatalf("read healthy job: %v", err)
 	}
-	if healthyStatus != "done" || healthyAttempts != 1 {
-		t.Fatalf("completed healthy job = (status=%q, attempts=%d), want (\"done\", 1)", healthyStatus, healthyAttempts)
+	if status != "done" || attempts != 0 {
+		t.Fatalf("healthy job = (status=%q, attempts=%d), want (\"done\", 0)", status, attempts)
+	}
+}
+
+// TestRunExecutesRecoveredJobsOneAtATime proves Run executes jobs stranded by
+// a crash one at a time, in ID order, before its workers claim anything else.
+func TestRunExecutesRecoveredJobsOneAtATime(t *testing.T) {
+	d := db.NewTestDB(t)
+	q := NewQueue(d)
+	baseCtx := testContext(t)
+	ctx, cancel := context.WithCancel(baseCtx)
+	defer cancel()
+
+	for _, label := range []string{"stale-1", "stale-2", "stale-3"} {
+		mustEnqueue(t, q, ctx, KindHydrate, label, queueTestPayload{Label: label})
+	}
+	if _, err := d.Exec(ctx, `UPDATE jobs SET status = 'running'`); err != nil {
+		t.Fatalf("seed running jobs: %v", err)
+	}
+	mustEnqueue(t, q, ctx, KindHydrate, "fresh", queueTestPayload{Label: "fresh"})
+
+	var (
+		mu          sync.Mutex
+		order       []string
+		inFlight    int
+		maxInFlight int
+	)
+	done := make(chan struct{})
+	q.Register(KindHydrate, func(ctx context.Context, payload []byte) error {
+		var p queueTestPayload
+		if err := json.Unmarshal(payload, &p); err != nil {
+			return err
+		}
+		mu.Lock()
+		order = append(order, p.Label)
+		inFlight++
+		if inFlight > maxInFlight {
+			maxInFlight = inFlight
+		}
+		mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		inFlight--
+		finished := len(order) == 4 && inFlight == 0
+		mu.Unlock()
+		if finished {
+			close(done)
+		}
+		return nil
+	})
+
+	runErr := make(chan error, 1)
+	go func() { runErr <- q.Run(ctx, 4) }()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for jobs to run")
+	}
+	cancel()
+	if err := <-runErr; err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	want := []string{"stale-1", "stale-2", "stale-3", "fresh"}
+	if strings.Join(order, ",") != strings.Join(want, ",") {
+		t.Fatalf("run order = %v, want %v", order, want)
+	}
+	if maxInFlight != 1 {
+		t.Fatalf("max jobs in flight = %d, want 1", maxInFlight)
+	}
+	var charged int
+	if err := d.QueryRow(baseCtx, `SELECT count(*) FROM jobs WHERE attempts > 0`).Scan(&charged); err != nil {
+		t.Fatalf("count charged jobs: %v", err)
+	}
+	if charged != 0 {
+		t.Fatalf("jobs charged an attempt = %d, want 0", charged)
 	}
 }
 

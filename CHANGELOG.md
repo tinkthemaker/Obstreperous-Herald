@@ -21,6 +21,7 @@ All notable user-facing changes to Edition are documented here. **Settings -> Re
 - **Recovery after server upgrades:** If a tab stays open across an Edition upgrade and tries to open a dialog whose script was replaced, Edition now shows a **Reload** prompt with a **Close** button instead of a blank screen.
 - **Deleted saved articles lingering in background sync:** The service worker now builds from the shared offline sync modules instead of a hand-maintained copy, so background and periodic sync remove deleted saved articles from offline storage just like foreground sync does.
 - **Contained background panics:** Unexpected panics in a background job handler or feed poll no longer crash the server. Affected jobs record a failure and stop after 5 attempts (including jobs interrupted by a process crash on restart), and panicking feeds back off normally while other feeds keep updating.
+- **Healthy jobs blamed for a crash:** When the server was killed outright (for example, out of memory), every background job that was running lost one of its 5 attempts, so a job that kept crashing the server could take healthy jobs down with it. Edition now charges a crash only to a job that was running alone, and after a crash it retries the interrupted jobs one at a time before starting other work, so a repeat crash points at the job that caused it.
 
 ## 2026-12-19: v2026.12.19 - Agent CLI, Hybrid Search, Retention Cleanup, OIDC, Pluggable AI, and Image Viewer
 

@@ -58,9 +58,6 @@ const (
 	// queueErrorBackoff is how long a worker waits after an infrastructure
 	// error before polling again, so a transient database outage does not spin.
 	queueErrorBackoff = time.Second
-	// staleRecoveryStagger separates requeued jobs that were interrupted while
-	// running, so a crash-looping job dead-letters without dragging siblings down.
-	staleRecoveryStagger = 30 * time.Second
 )
 
 // Queue is a SQLite-backed job queue. It is safe for concurrent use.
@@ -199,28 +196,27 @@ func (q *Queue) RunOnce(ctx context.Context) (bool, error) {
 	if !ok {
 		return false, nil
 	}
+	if err := q.execute(ctx, job); err != nil {
+		return false, err
+	}
+	return true, nil
+}
 
+// execute runs a claimed job and records the outcome. Handler failures are
+// recorded on the job; only status-write errors are returned.
+func (q *Queue) execute(ctx context.Context, job claimedJob) error {
 	if err := q.invoke(ctx, job); err != nil {
 		bookkeepingCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingTimeout)
 		defer cancel()
 		if ctx.Err() != nil {
-			if err := q.release(bookkeepingCtx, job.id); err != nil {
-				return false, err
-			}
-			return true, nil
+			return q.release(bookkeepingCtx, job.id)
 		}
-		if err := q.recordFailure(bookkeepingCtx, job.id, err); err != nil {
-			return false, err
-		}
-		return true, nil
+		return q.recordFailure(bookkeepingCtx, job.id, err)
 	}
 
 	bookkeepingCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bookkeepingTimeout)
 	defer cancel()
-	if err := q.markDone(bookkeepingCtx, job.id); err != nil {
-		return false, err
-	}
-	return true, nil
+	return q.markDone(bookkeepingCtx, job.id)
 }
 
 // invoke calls the registered handler for job outside the claim transaction.
@@ -330,11 +326,14 @@ func retryBackoff(base time.Duration, attempts int64) time.Duration {
 	return delay
 }
 
-// Run drains the queue with workers concurrent goroutines. Jobs stranded in
-// 'running' by a previous process are released first, and jobs delayed by a
-// transient failure become due, because a restart is how an operator applies a
-// new provider key. A transient infrastructure error backs off that worker
-// instead of stopping the queue, and Run returns nil when ctx is canceled.
+// Run drains the queue with workers concurrent goroutines. Jobs delayed by a
+// transient failure become due first, because a restart is how an operator
+// applies a new provider key. Jobs stranded in 'running' by a previous process
+// are then released and run one at a time before the workers start, so if one
+// of them kills the process again it is the only job left running and the only
+// one charged an attempt. A transient infrastructure error backs off that
+// worker instead of stopping the queue, and Run returns nil when ctx is
+// canceled.
 func (q *Queue) Run(ctx context.Context, workers int) error {
 	if workers < 1 {
 		workers = 1
@@ -343,13 +342,20 @@ func (q *Queue) Run(ctx context.Context, workers int) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	if stale, err := q.RecoverStaleRunning(ctx); err != nil {
-		slog.Warn("job queue: recover stale running jobs", "error", err)
-	} else if stale > 0 {
-		slog.Info("job queue: recovered stale running jobs", "count", stale)
-	}
 	if err := q.resumeDelayed(ctx); err != nil {
 		slog.Warn("job queue: resume delayed jobs", "error", err)
+	}
+	stale, requeued, err := q.recoverStale(ctx)
+	if err != nil {
+		slog.Warn("job queue: recover stale running jobs", "error", err)
+	} else if stale > 0 {
+		slog.Info("job queue: recovered stale running jobs", "count", stale, "requeued", len(requeued))
+	}
+	if err := q.runIsolated(ctx, requeued); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		slog.Warn("job queue: run recovered jobs", "error", err)
 	}
 
 	var wg sync.WaitGroup
@@ -408,14 +414,26 @@ func (q *Queue) PendingCount(ctx context.Context) (int64, error) {
 }
 
 // RecoverStaleRunning resets jobs stranded in 'running' by a crash or kill, so
-// a fresh queue process runs them again. Each recovery counts as an attempt and
-// dead-letters jobs that reach maxAttempts. Surviving jobs are staggered apart
-// so a single crash-looping job dead-letters before healthy siblings are
-// retried. It returns how many rows were updated.
+// a fresh queue process runs them again, and returns how many rows it updated.
+//
+// A lone stranded job was the only work in flight when the process died, so
+// the crash counts as one of its attempts and it is dead-lettered at
+// maxAttempts. That catches crashes recover() cannot, such as an OOM kill.
+// When several jobs are stranded, the culprit cannot be told apart from
+// healthy jobs that happened to be running beside it, so none is charged; Run
+// then executes them one at a time, and a repeat crash leaves only the culprit
+// stranded.
 func (q *Queue) RecoverStaleRunning(ctx context.Context) (int64, error) {
+	stale, _, err := q.recoverStale(ctx)
+	return stale, err
+}
+
+// recoverStale implements RecoverStaleRunning and also returns the IDs of the
+// jobs it returned to 'pending', in ID order.
+func (q *Queue) recoverStale(ctx context.Context) (int64, []int64, error) {
 	tx, err := q.db.Begin(ctx)
 	if err != nil {
-		return 0, fmt.Errorf("begin recover stale running jobs: %w", err)
+		return 0, nil, fmt.Errorf("begin recover stale running jobs: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -425,57 +443,105 @@ func (q *Queue) RecoverStaleRunning(ctx context.Context) (int64, error) {
 	}
 	rows, err := tx.Query(ctx, `SELECT id, attempts FROM jobs WHERE status = 'running' ORDER BY id`)
 	if err != nil {
-		return 0, fmt.Errorf("query stale running jobs: %w", err)
+		return 0, nil, fmt.Errorf("query stale running jobs: %w", err)
 	}
 	var stale []staleJob
 	for rows.Next() {
 		var j staleJob
 		if err := rows.Scan(&j.id, &j.attempts); err != nil {
 			rows.Close()
-			return 0, fmt.Errorf("scan stale running job: %w", err)
+			return 0, nil, fmt.Errorf("scan stale running job: %w", err)
 		}
 		stale = append(stale, j)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return 0, fmt.Errorf("iterate stale running jobs: %w", err)
+		return 0, nil, fmt.Errorf("iterate stale running jobs: %w", err)
 	}
 	rows.Close()
 	if len(stale) == 0 {
-		return 0, nil
+		return 0, nil, nil
 	}
 
-	now := q.now()
-	pendingIdx := 0
+	now := db.FormatTime(q.now())
+	charge := len(stale) == 1
+	requeued := make([]int64, 0, len(stale))
 	for _, j := range stale {
-		nextAttempts := j.attempts + 1
-		if nextAttempts >= maxAttempts {
+		attempts := j.attempts
+		if charge {
+			attempts++
+		}
+		if attempts >= maxAttempts {
 			if _, err := tx.Exec(ctx, `
 				UPDATE jobs
 				SET status = 'failed',
 				    attempts = ?,
 				    run_after = ?,
 				    last_error = COALESCE(NULLIF(last_error, ''), 'job interrupted while running')
-				WHERE id = ?`, nextAttempts, db.FormatTime(now), j.id); err != nil {
-				return 0, fmt.Errorf("dead-letter stale running job %d: %w", j.id, err)
+				WHERE id = ?`, attempts, now, j.id); err != nil {
+				return 0, nil, fmt.Errorf("dead-letter stale running job %d: %w", j.id, err)
 			}
 			continue
 		}
-		runAfter := now.Add(time.Duration(pendingIdx) * staleRecoveryStagger)
-		pendingIdx++
 		if _, err := tx.Exec(ctx, `
 			UPDATE jobs
 			SET status = 'pending',
 			    attempts = ?,
 			    run_after = ?
-			WHERE id = ?`, nextAttempts, db.FormatTime(runAfter), j.id); err != nil {
-			return 0, fmt.Errorf("requeue stale running job %d: %w", j.id, err)
+			WHERE id = ?`, attempts, now, j.id); err != nil {
+			return 0, nil, fmt.Errorf("requeue stale running job %d: %w", j.id, err)
 		}
+		requeued = append(requeued, j.id)
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("commit recover stale running jobs: %w", err)
+		return 0, nil, fmt.Errorf("commit recover stale running jobs: %w", err)
 	}
-	return int64(len(stale)), nil
+	return int64(len(stale)), requeued, nil
+}
+
+// runIsolated runs the given jobs one at a time, in order, skipping any that
+// are no longer runnable. Run uses it for jobs recovered after a crash, so
+// only one of them is ever in 'running' while they are retried.
+func (q *Queue) runIsolated(ctx context.Context, ids []int64) error {
+	for _, id := range ids {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		job, ok, err := q.claimID(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		if err := q.execute(ctx, job); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// claimID claims the job with the given ID if it is pending and runnable,
+// under the same rules as claim.
+func (q *Queue) claimID(ctx context.Context, id int64) (claimedJob, bool, error) {
+	var (
+		job     claimedJob
+		payload []byte
+	)
+	err := q.db.WriteQueryRow(ctx, `
+		UPDATE jobs
+		SET status = 'running'
+		WHERE id = ? AND status = 'pending' AND run_after <= ?
+		  AND (transient_attempts = 0 OR kind NOT IN (SELECT value FROM json_each(?)))
+		RETURNING id, kind, payload`, id, db.FormatTime(q.now()), q.held).Scan(&job.id, &job.kind, &payload)
+	if errors.Is(err, db.ErrNoRows) {
+		return claimedJob{}, false, nil
+	}
+	if err != nil {
+		return claimedJob{}, false, fmt.Errorf("claim job %d: %w", id, err)
+	}
+	job.payload = payload
+	return job, true, nil
 }
 
 // RetryFailed gives dead-lettered jobs a fresh start and returns how many it
