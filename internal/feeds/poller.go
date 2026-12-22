@@ -174,7 +174,7 @@ func (p *Poller) PollFeedNow(ctx context.Context, feedID int64) error {
 
 	newArticles := make([]pollNewArticle, 0, len(parsed.Items))
 	for _, item := range parsed.Items {
-		article, inserted, err := p.insertArticle(ctx, tx, feedID, feed.url, parsed.Link, usesRDFItemIDs(parsed), item)
+		article, inserted, err := p.insertArticle(ctx, tx, feedID, feed.url, parsed.Link, legacyIDRulesFor(parsed), item)
 		if err != nil {
 			return err
 		}
@@ -341,7 +341,7 @@ type pollNewArticle struct {
 
 // insertArticle maps one feed item to an article row, inserting it unless the
 // feed already has an article with the same GUID.
-func (p *Poller) insertArticle(ctx context.Context, tx db.DBTX, feedID int64, feedURL string, feedLink string, rdfItemIDs bool, item *gofeed.Item) (pollNewArticle, bool, error) {
+func (p *Poller) insertArticle(ctx context.Context, tx db.DBTX, feedID int64, feedURL string, feedLink string, legacyRules legacyIDRules, item *gofeed.Item) (pollNewArticle, bool, error) {
 	contentRaw := item.Content
 	if contentRaw == "" {
 		contentRaw = item.Description
@@ -361,8 +361,7 @@ func (p *Poller) insertArticle(ctx context.Context, tx db.DBTX, feedID int64, fe
 		guid = item.Link
 	}
 	if guid == "" {
-		sum := sha256.Sum256([]byte(item.Title + "\x00" + item.Link + "\x00" + contentRaw))
-		guid = hex.EncodeToString(sum[:])
+		guid = contentGUID(item.Title, item.Link, contentRaw)
 	}
 
 	title := item.Title
@@ -390,7 +389,7 @@ func (p *Poller) insertArticle(ctx context.Context, tx db.DBTX, feedID int64, fe
 	}
 	linkedJSON := db.JSONStrings(extractItemLinkedURLs(articleURL, item, contentHTML))
 
-	if legacyGUIDs := legacyArticleGUIDs(item, guid, contentRaw, rdfItemIDs); len(legacyGUIDs) > 0 {
+	if legacyGUIDs := legacyArticleGUIDs(item, guid, contentRaw, legacyRules); len(legacyGUIDs) > 0 {
 		var exists int
 		err := tx.QueryRow(ctx,
 			`SELECT 1 FROM articles WHERE feed_id = ? AND guid = ?`,
@@ -483,18 +482,45 @@ func (p *Poller) updateExistingArticle(ctx context.Context, tx db.DBTX, feedID i
 	return nil
 }
 
-// usesRDFItemIDs reports whether feed is RSS 1.0, whose entries gofeed
-// identifies by rdf:about since v1.7.0. Before that they had no GUID.
-func usesRDFItemIDs(feed *gofeed.Feed) bool {
-	return feed.FeedType == "rss" && feed.FeedVersion == "1.0"
+// legacyIDRules records how gofeed v1.5.0 identified a feed's entries where
+// v1.7.0 differs, so legacyArticleGUIDs only offers keys v1.5.0 could have
+// produced for this kind of feed.
+type legacyIDRules struct {
+	// rss is set for RSS of any version. v1.5.0 never filled an empty item
+	// link from an embedded atom:link, so an entry with no ID and no <link>
+	// was stored under its content hash.
+	rss bool
+	// rdfItemIDs is set for RSS 1.0, whose entries v1.7.0 identifies by
+	// rdf:about. v1.5.0 gave them no GUID.
+	rdfItemIDs bool
+	// atom is set for Atom, whose entry IDs and link hrefs v1.5.0 always
+	// round-tripped through url.Parse, percent-escaping them.
+	atom bool
+}
+
+// legacyIDRulesFor returns the legacy ID rules that apply to feed.
+func legacyIDRulesFor(feed *gofeed.Feed) legacyIDRules {
+	return legacyIDRules{
+		rss:        feed.FeedType == "rss",
+		rdfItemIDs: feed.FeedType == "rss" && feed.FeedVersion == "1.0",
+		atom:       feed.FeedType == "atom",
+	}
+}
+
+// contentGUID is the GUID of an entry that has neither an ID nor a link.
+func contentGUID(title, link, contentRaw string) string {
+	sum := sha256.Sum256([]byte(title + "\x00" + link + "\x00" + contentRaw))
+	return hex.EncodeToString(sum[:])
 }
 
 // legacyArticleGUIDs returns the keys gofeed v1.5.0 gave this entry when they
 // differ from guid, so upgraded feeds keep existing rows instead of inserting
-// duplicates. The link and content keys apply only to RSS 1.0: elsewhere an
-// entry may link to an older entry whose GUID is that link, and matching them
-// would drop the new one.
-func legacyArticleGUIDs(item *gofeed.Item, guid, contentRaw string, rdfItemIDs bool) []string {
+// duplicates. Each key is offered only for the feed types where v1.5.0
+// produced it. In particular the link is offered only for RSS 1.0: elsewhere
+// an entry may link to an older entry whose GUID is that link, and matching
+// them would drop the new one. The content hash covers the title and content,
+// so it only matches the same entry.
+func legacyArticleGUIDs(item *gofeed.Item, guid, contentRaw string, rules legacyIDRules) []string {
 	var candidates []string
 	add := func(candidate string) {
 		if candidate == "" || candidate == guid {
@@ -508,17 +534,22 @@ func legacyArticleGUIDs(item *gofeed.Item, guid, contentRaw string, rdfItemIDs b
 		candidates = append(candidates, candidate)
 	}
 
-	if rdfItemIDs && item.GUID != "" && item.Link != "" {
+	if rules.rdfItemIDs && item.GUID != "" && item.Link != "" {
 		add(item.Link)
 	}
-	if parsed, err := url.Parse(guid); err == nil {
-		if escaped := parsed.String(); escaped != "" && escaped != guid {
-			add(escaped)
+	if rules.atom {
+		if parsed, err := url.Parse(guid); err == nil {
+			if escaped := parsed.String(); escaped != "" && escaped != guid {
+				add(escaped)
+			}
 		}
 	}
-	if rdfItemIDs && item.GUID != "" && item.Link == "" {
-		sum := sha256.Sum256([]byte(item.Title + "\x00" + item.Link + "\x00" + contentRaw))
-		add(hex.EncodeToString(sum[:]))
+	// An RSS entry v1.5.0 hashed had no usable ID and no <link>. v1.7.0 may now
+	// give it an ID from rdf:about or a link from atom:link, either of which
+	// changes guid, so offer the hash it was stored under, computed without a
+	// link.
+	if rules.rss && (item.GUID == "" || rules.rdfItemIDs) {
+		add(contentGUID(item.Title, "", contentRaw))
 	}
 	return candidates
 }
