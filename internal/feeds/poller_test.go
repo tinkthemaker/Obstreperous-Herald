@@ -1773,3 +1773,114 @@ func TestPollerKeepsNewEntryThatLinksToAnOlderEntry(t *testing.T) {
 		t.Fatalf("article count = %d, want 2: the follow-up was dropped", got)
 	}
 }
+
+// pollLegacyFixture serves feedXML, seeds one read and saved article stored
+// under seedGUID (as gofeed v1.5.0 identified it), polls once, and returns how
+// many articles the feed has afterwards.
+func pollLegacyFixture(t *testing.T, contentType, feedXML, seedGUID string) int {
+	t.Helper()
+	d := db.NewTestDB(t)
+	ctx := context.Background()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		fmt.Fprint(w, feedXML)
+	}))
+	defer srv.Close()
+
+	var feedID int64
+	if err := d.WriteQueryRow(ctx,
+		`INSERT INTO feeds (kind, url, title) VALUES ('rss', ?, 'Legacy Feed') RETURNING id`,
+		srv.URL+"/feed.xml",
+	).Scan(&feedID); err != nil {
+		t.Fatalf("insert feed: %v", err)
+	}
+	now := db.FormatTime(time.Now().UTC())
+	if _, err := d.Exec(ctx, `
+		INSERT INTO articles (feed_id, guid, url, canonical_url, linked_urls, title, content_html, content_text, published_at, fetched_at, state_updated_at, is_read, read_at, is_saved, saved_at)
+		VALUES (?, ?, 'https://news.example/old', 'https://news.example/old', '[]', 'Old', '<p>Old.</p>', 'Old.', ?, ?, ?, 1, ?, 1, ?)`,
+		feedID, seedGUID, now, now, now, now, now,
+	); err != nil {
+		t.Fatalf("seed legacy article: %v", err)
+	}
+
+	poller := NewPoller(d, srv.Client(), &pollerTestEnqueuer{}, 1)
+	if err := poller.PollFeedNow(ctx, feedID); err != nil {
+		t.Fatalf("PollFeedNow: %v", err)
+	}
+	return pollerTestCountArticles(t, d, feedID)
+}
+
+// gofeed v1.7.0 fills an empty RSS item link from an embedded atom:link, so an
+// RSS 2.0 entry with no <guid> and no <link> no longer gets the content hash
+// v1.5.0 stored it under.
+func TestPollerRSS2AtomLinkKeepsLegacyContentHashArticle(t *testing.T) {
+	const feedXML = `<?xml version="1.0"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom"><channel>
+  <title>News</title><link>https://news.example/</link><description>d</description>
+  <item>
+    <title>Story 1</title>
+    <atom:link rel="alternate" href="https://news.example/story/1"/>
+    <description>Body of story 1.</description>
+  </item>
+</channel></rss>`
+	parsed, err := gofeed.NewParser().ParseString(feedXML)
+	if err != nil {
+		t.Fatalf("parse fixture: %v", err)
+	}
+	item := parsed.Items[0]
+	if item.GUID != "" || item.Link != "https://news.example/story/1" {
+		t.Fatalf("parsed item GUID=%q Link=%q, want no GUID and the atom:link href", item.GUID, item.Link)
+	}
+
+	if got := pollLegacyFixture(t, "application/rss+xml", feedXML, contentGUID(item.Title, "", item.Description)); got != 1 {
+		t.Fatalf("article count = %d, want 1 (the legacy article, not a duplicate)", got)
+	}
+}
+
+// An RSS 1.0 entry with rdf:about and an atom:link but no <link> was stored by
+// v1.5.0 under the content hash, computed without a link.
+func TestPollerRSS1AtomLinkKeepsLegacyContentHashArticle(t *testing.T) {
+	const feedXML = `<?xml version="1.0" encoding="UTF-8"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns="http://purl.org/rss/1.0/" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel rdf:about="https://news.example/rss1">
+    <title>RSS 1.0 Feed</title><link>https://news.example/</link><description>d</description>
+  </channel>
+  <item rdf:about="urn:example:article:7">
+    <title>Story 7</title>
+    <atom:link rel="alternate" href="https://news.example/story/7"/>
+    <description>Body of story 7.</description>
+  </item>
+</rdf:RDF>`
+	parsed, err := gofeed.NewParser().ParseString(feedXML)
+	if err != nil {
+		t.Fatalf("parse fixture: %v", err)
+	}
+	item := parsed.Items[0]
+	if item.GUID != "urn:example:article:7" || item.Link != "https://news.example/story/7" {
+		t.Fatalf("parsed item GUID=%q Link=%q, want rdf:about and the atom:link href", item.GUID, item.Link)
+	}
+
+	if got := pollLegacyFixture(t, "application/rss+xml", feedXML, contentGUID(item.Title, "", item.Description)); got != 1 {
+		t.Fatalf("article count = %d, want 1 (the legacy article, not a duplicate)", got)
+	}
+}
+
+// gofeed v1.5.0 never percent-escaped an RSS <guid>, so a new RSS entry whose
+// GUID differs from an older one only by escaping is a different entry.
+func TestPollerRSSDoesNotMatchEscapedGUIDToOlderEntry(t *testing.T) {
+	const feedXML = `<?xml version="1.0"?>
+<rss version="2.0"><channel>
+  <title>News</title><link>https://news.example/</link><description>d</description>
+  <item>
+    <title>Cafe</title>
+    <link>https://news.example/café</link>
+    <guid>https://news.example/café</guid>
+    <description>A different story.</description>
+  </item>
+</channel></rss>`
+
+	if got := pollLegacyFixture(t, "application/rss+xml", feedXML, "https://news.example/caf%C3%A9"); got != 2 {
+		t.Fatalf("article count = %d, want 2 (the new entry must not be folded into the older one)", got)
+	}
+}
