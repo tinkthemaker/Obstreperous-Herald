@@ -5,6 +5,7 @@
 //   using the shared offlineStore + syncEngine modules
 // Intentionally implements zero Push or Notification APIs.
 
+import { assertBackgroundSyncCompleted } from './lib/backgroundSync'
 import { createIndexedDBOfflineStore } from './lib/offlineStore'
 import { IMAGE_CACHE_NAME, runSyncCycle } from './lib/syncEngine'
 
@@ -78,7 +79,8 @@ const SHELL_URLS = [
   '/icons/icon-512.png',
 ]
 
-const offlineStore = createIndexedDBOfflineStore()
+// Storage errors must reject the sync event so the browser retries it.
+const offlineStore = createIndexedDBOfflineStore({ throwOnError: true })
 
 async function fetchPrecacheAssets(): Promise<string[]> {
   try {
@@ -239,9 +241,7 @@ async function runBackgroundSync(): Promise<void> {
       client.postMessage({ type: 'SYNC_COMPLETE' })
     }
   }
-  if (status.phase === 'error') {
-    throw new Error(status.error || 'Background sync failed')
-  }
+  assertBackgroundSyncCompleted(status)
 }
 
 sw.addEventListener('sync', (event) => {

@@ -525,12 +525,24 @@ function txDone(tx: IDBTransaction): Promise<void> {
   })
 }
 
-export function createIndexedDBOfflineStore(): OfflineStore {
+export interface IndexedDBOfflineStoreOptions {
+  /**
+   * Rethrow IndexedDB errors instead of returning each method's fallback.
+   * The service worker sets this so a failed write rejects the sync event and
+   * the browser retries it, rather than reporting success.
+   */
+  throwOnError?: boolean
+}
+
+export function createIndexedDBOfflineStore(
+  options: IndexedDBOfflineStoreOptions = {},
+): OfflineStore {
+  const { throwOnError = false } = options
   let dbPromise: Promise<IDBDatabase> | null = null
 
   function openDB(): Promise<IDBDatabase> {
     if (dbPromise) return dbPromise
-    dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
+    const opening = new Promise<IDBDatabase>((resolve, reject) => {
       const req = indexedDB.open(OFFLINE_DB_NAME, OFFLINE_DB_VERSION)
       req.onupgradeneeded = () => {
         const db = req.result
@@ -546,13 +558,29 @@ export function createIndexedDBOfflineStore(): OfflineStore {
           }
         }
       }
-      req.onsuccess = () => resolve(req.result)
+      req.onsuccess = () => {
+        const db = req.result
+        const forget = () => {
+          if (dbPromise === opening) dbPromise = null
+        }
+        // A newer version of Edition is upgrading the database: let go so the
+        // upgrade is not blocked, and reopen on the next call.
+        db.onversionchange = () => {
+          db.close()
+          forget()
+        }
+        // The browser closed the connection, for example after site data was
+        // cleared. Reopen on the next call instead of reusing a dead handle.
+        db.onclose = forget
+        resolve(db)
+      }
       req.onerror = () => {
-        dbPromise = null
+        if (dbPromise === opening) dbPromise = null
         reject(req.error ?? new Error('Failed to open IndexedDB'))
       }
     })
-    return dbPromise
+    dbPromise = opening
+    return opening
   }
 
   async function safe<T>(
@@ -562,7 +590,8 @@ export function createIndexedDBOfflineStore(): OfflineStore {
     try {
       const db = await openDB()
       return await fn(db)
-    } catch {
+    } catch (err) {
+      if (throwOnError) throw err
       return fallback
     }
   }
