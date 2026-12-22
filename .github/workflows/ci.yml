@@ -69,3 +69,14 @@ jobs:
       - run: npm --prefix web ci --no-audit --no-fund
       - run: npm --prefix web run build
       - run: CGO_ENABLED=0 go build -tags embed -o edition ./cmd/edition
+
+  docker-build:
+    name: Docker build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build -t edition-ci .
+      - run: docker run --rm edition-ci --help

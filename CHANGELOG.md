@@ -17,6 +17,7 @@ All notable user-facing changes to Edition are documented here. **Settings -> Re
 - **Automatic finished job cleanup:** Edition now deletes `done` jobs after 7 days and `failed` jobs after 30 days at startup and daily in batches of 1,000, even when article retention is disabled, without deleting articles. `edition prune` uses the same limits.
 
 ### Fixed
+- **Docker builds:** `docker compose up -d --build` works again. It had been failing because the image build was missing a file.
 - **Lost work during AI outages:** Edition used to give up on an article after about 15 seconds of AI provider trouble and never grouped it into stories or topics. It now keeps trying for up to 7 days, including when a key is rejected or a quota runs out, and retries right away after a restart.
 - **Recovery after server upgrades:** If a tab stays open across an Edition upgrade and tries to open a dialog whose script was replaced, Edition now shows a **Reload** prompt with a **Close** button instead of a blank screen.
 - **Deleted saved articles lingering in background sync:** The service worker now builds from the shared offline sync modules instead of a hand-maintained copy, so background and periodic sync remove deleted saved articles from offline storage just like foreground sync does.
