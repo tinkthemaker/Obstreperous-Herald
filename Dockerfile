@@ -7,6 +7,8 @@ RUN npm ci --no-audit --no-fund
 COPY web/ ./
 COPY CHANGELOG.md /src/CHANGELOG.md
 COPY VERSION /src/VERSION
+# npm run build type-checks the tests, and one imports the shared ranking scores.
+COPY internal/ranking/testdata/scores.json /src/internal/ranking/testdata/scores.json
 RUN npm run build
 
 FROM golang:1.26-alpine AS build
