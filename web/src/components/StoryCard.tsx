@@ -990,6 +990,9 @@ export function StoryCard({
               offline={compare.offline}
               buttonRef={compareButtonRef}
               onRetry={() => compare.onRetry(item.id)}
+              generating={compare.generatingIds[item.id] === true}
+              generateError={compare.generateErrorsById[item.id] ?? null}
+              onGenerate={() => compare.onGenerate(item.id)}
               onShowSource={(articleId) => compare.onShowSource(index, articleId)}
             />
           </div>

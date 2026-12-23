@@ -254,6 +254,8 @@ describe('service worker security hygiene', () => {
     expect(predicate({ pathname: '/api/social/sources/1' })).toBe(false)
     expect(predicate({ pathname: '/api/stream' })).toBe(true)
     expect(predicate({ pathname: '/api/stories/cluster/1/voices' })).toBe(true)
+    expect(predicate({ pathname: '/api/clusters/1/comparison' })).toBe(false)
+    expect(predicate({ pathname: '/api/clusters/1/previous-coverage' })).toBe(true)
   })
 
   it.each(['/device', '/device/', '/device//', '/#share=1&title=Synthetic'])(

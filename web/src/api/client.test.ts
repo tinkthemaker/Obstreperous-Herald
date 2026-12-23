@@ -278,6 +278,33 @@ describe('apiClient', () => {
     })
   })
 
+  it('generates a comparison with POST', async () => {
+    installFetch((url, init) => {
+      expect(url.pathname).toBe('/api/clusters/7/comparison')
+      expect(init?.method).toBe('POST')
+      return jsonResponse({ cluster_id: 7, status: 'ready', groups: null })
+    })
+    expect(await apiClient.generateClusterComparison(7)).toEqual({
+      cluster_id: 7,
+      status: 'ready',
+      independent_source_count: null,
+      groups: [],
+    })
+  })
+
+  it('loads and updates AI settings', async () => {
+    installFetch((url, init) => {
+      expect(url.pathname).toBe('/api/settings/ai')
+      const patch = init?.method === 'PUT' ? JSON.parse(String(init.body)) : {}
+      return jsonResponse({ check_single_source: true, comparison_text_limit: 32000, ...patch })
+    })
+    expect((await apiClient.getAISettings()).comparison_text_limit).toBe(32000)
+    expect(await apiClient.updateAISettings({ check_single_source: false })).toEqual({
+      check_single_source: false,
+      comparison_text_limit: 32000,
+    })
+  })
+
   it('loads editions and previous coverage with refresh flags', async () => {
     const topicBrief = {
       id: 3,

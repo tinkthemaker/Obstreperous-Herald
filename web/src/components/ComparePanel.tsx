@@ -4,6 +4,7 @@ import type { Article, ClusterComparison, StreamItem } from '../api/types'
 import { coversSameArticles, headlineGroups, sourceName, textBasisNote } from '../lib/comparison'
 import type { HeadlineGroup, HeadlineGroups } from '../lib/comparison'
 import { formatAge } from '../lib/format'
+import { CompareFacts, compareHeadingClass } from './CompareFacts'
 import { RetryRow } from './PreviousCoveragePanel'
 
 /** What the reader's story cards need to show and control comparisons. */
@@ -15,6 +16,9 @@ export interface StoryCompare {
   offline: boolean
   onToggle: (clusterId: number) => void
   onRetry: (clusterId: number) => void
+  generatingIds: Record<number, boolean>
+  generateErrorsById: Record<number, string>
+  onGenerate: (clusterId: number) => void
   onShowSource: (itemIndex: number, articleId: number) => void
 }
 
@@ -27,6 +31,9 @@ export interface ComparePanelProps {
   /** Gets focus back when the panel closes while focus is inside it. */
   buttonRef: RefObject<HTMLButtonElement | null>
   onRetry: () => void
+  generating: boolean
+  generateError: string | null
+  onGenerate: () => void
   onShowSource: (articleId: number) => void
 }
 
@@ -144,6 +151,9 @@ export function ComparePanel({
   offline,
   buttonRef,
   onRetry,
+  generating,
+  generateError,
+  onGenerate,
   onShowSource,
 }: ComparePanelProps): JSX.Element {
   const headingId = useId()
@@ -165,7 +175,7 @@ export function ComparePanel({
   const current =
     comparison !== null && coversSameArticles(comparison.groups, item.articles)
   const status = current
-    ? textBasisNote(groups)
+    ? textBasisNote(groups, comparison)
     : loading
       ? 'Checking how much text each source provided...'
       : offline && !error
@@ -195,7 +205,7 @@ export function ComparePanel({
       {singleReport ? (
         <p className="mt-2 text-[13px] text-prose">{singleReport}</p>
       ) : null}
-      <h4 className="mt-3 text-[12px] font-semibold uppercase tracking-[0.08em] text-subtle">
+      <h4 className={`mt-3 ${compareHeadingClass}`}>
         Headlines
       </h4>
       <ul className="mt-0.5 divide-y divide-border-subtle">
@@ -207,6 +217,17 @@ export function ComparePanel({
           />
         ))}
       </ul>
+      {comparison && comparison.status !== 'same_text' && groups.length > 1 ? (
+        <CompareFacts
+          comparison={comparison}
+          articles={item.articles}
+          generating={generating}
+          error={generateError}
+          offline={offline}
+          onGenerate={onGenerate}
+          onShowSource={onShowSource}
+        />
+      ) : null}
       <p role="status" className="mt-2 text-[12px] text-subtle empty:hidden">
         {status}
       </p>

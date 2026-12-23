@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+
+	"github.com/obra/edition/internal/model"
 )
 
 type responsesRequest struct {
@@ -24,6 +26,18 @@ type responseOutputItem struct {
 
 type responsesResponse struct {
 	Output []responseOutputItem `json:"output"`
+	Usage  json.RawMessage      `json:"usage"`
+}
+
+// reportedTokens reads one count from a reply's usage object. Usage is only a
+// hint and servers vary, so anything unexpected counts as not reported.
+func reportedTokens(usage json.RawMessage, field string) int {
+	var fields map[string]json.RawMessage
+	var count float64
+	if json.Unmarshal(usage, &fields) != nil || json.Unmarshal(fields[field], &count) != nil || count < 0 {
+		return 0
+	}
+	return int(count)
 }
 
 // GenerateJSON asks a full LLM for JSON and decodes the text content of its
@@ -31,19 +45,28 @@ type responsesResponse struct {
 // stripped before decoding. When out is nil, GenerateJSON only checks that the
 // payload is valid JSON.
 func (c *Client) GenerateJSON(ctx context.Context, model, instructions, input string, out any) error {
+	_, err := c.GenerateJSONWithUsage(ctx, model, instructions, input, out)
+	return err
+}
+
+// GenerateJSONWithUsage is GenerateJSON plus the token usage the provider
+// reported. Usage is returned with a decode error too.
+func (c *Client) GenerateJSONWithUsage(ctx context.Context, modelName, instructions, input string, out any) (model.TokenUsage, error) {
+	var usage model.TokenUsage
 	body, err := c.do(ctx, "/responses", responsesRequest{
-		Model:        model,
+		Model:        modelName,
 		Instructions: instructions,
 		Input:        input,
 	})
 	if err != nil {
-		return err
+		return usage, err
 	}
 
 	var resp responsesResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
-		return c.errorf("decode /responses response: %w", err)
+		return usage, c.errorf("decode /responses response: %w", err)
 	}
+	usage.InputTokens = reportedTokens(resp.Usage, "input_tokens")
 
 	var text strings.Builder
 	for _, item := range resp.Output {
@@ -57,7 +80,7 @@ func (c *Client) GenerateJSON(ctx context.Context, model, instructions, input st
 		}
 	}
 
-	return c.decodeModelJSON(text.String(), out)
+	return usage, c.decodeModelJSON(text.String(), out)
 }
 
 // decodeModelJSON decodes the JSON in a model's reply into out, ignoring one

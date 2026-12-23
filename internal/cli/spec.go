@@ -385,6 +385,18 @@ var rootCommands = []*cmdSpec{
 		},
 	},
 	{
+		Name:    "compare",
+		Summary: "Show how a story cluster's sources compare via GET /api/clusters/{id}/comparison. With --generate, compare their facts with AI via POST.",
+		Usage:   "edition compare <cluster-id> [--generate] [flags]",
+		Flags: []flagDef{
+			{key: "generate", token: "--generate", kind: flagBool, usage: "Ask the AI models for a new comparison (1 to 9 requests; waits up to 200s unless --timeout is set)"},
+		},
+		Examples: []string{
+			"edition compare 7",
+			"edition compare 7 --generate",
+		},
+	},
+	{
 		Name:       "feeds",
 		Summary:    "List, discover, add, update, delete, and import/export feeds.",
 		Usage:      "edition feeds [list|discover|add|update|delete|opml-export|opml-import] [flags]",
@@ -826,6 +838,7 @@ Common flows:
   edition stream --scope all --filter unread --limit 20 --fields id,headline,feed_title,url
   edition search 'sqlite wal' --mode hybrid --limit 10
   edition article get 42 --format markdown
+  edition compare 7                       # add --generate to spend AI requests on a new comparison
   edition article read 42 43              # or: printf '42\n43\n' | edition article read -
   edition save https://example.com/post --title 'Post' --tags reading --html-file -
   edition stream mark-all-read --scope feed --id 3 --dry-run

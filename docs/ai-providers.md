@@ -5,8 +5,8 @@ Edition uses three AI roles:
 | Role | Used for | Request |
 | --- | --- | --- |
 | Embeddings | Article vectors, story candidates, ranking, coverage | `POST {base}/embeddings` |
-| Decisions | Same-story and topic checks | `POST {base}/systemone` (`noul` questions) |
-| Text generation | Story overviews, edition briefs, topic naming | `POST {base}/responses`, JSON in the reply |
+| Decisions | Same-story and topic checks, checking comparisons | `POST {base}/systemone` (`noul` questions) |
+| Text generation | Story overviews, edition briefs, topic naming, comparing sources | `POST {base}/responses`, JSON in the reply |
 
 Roles that use the `openai` provider send decisions and text generation to `POST {base}/chat/completions` instead, which almost every AI service and local server supports.
 
@@ -85,10 +85,25 @@ In a small comparison on real articles, with Jev as the reference and Edition's 
 
 Agreement is not accuracy, and the samples are small. The 9B model mostly erred by joining articles that only shared a subject. Mistral took about 4 seconds per request, against 0.1 seconds for Jev. After switching, look through your story clusters and raise `EDITION_STORY_DECIDE_THRESHOLD` if unrelated articles are grouped.
 
+## Comparing sources
+
+**Compare facts** on a story asks the text generation model what its sources agree and disagree on. It runs only when you select it, never in the background.
+
+| Part | Requests |
+| --- | --- |
+| Comparison | 1 to the text generation model |
+| Check of "only one reports" claims | 0 to 8 to the decision model: one for each compared source that could also make a claim, and none when there are no such claims |
+
+A story with 3 independent sources typically needs 4 requests. Turn the check off under **Settings -> AI** to always use 1; the "Only one reports" section is then hidden.
+
+One comparison sends up to 32,000 characters of article text, roughly 8,000 tokens, from at most 8 sources. If your model has a smaller context window, lower **Comparison text limit** under **Settings -> AI**. When a provider rejects the input as too long, Edition retries once with half the text.
+
+Ollama cuts input that does not fit without reporting an error. Edition notices when the reported token count is far too low, stores nothing, and says that the context window is too small. To use comparisons with a local Ollama, start it with `OLLAMA_CONTEXT_LENGTH=16384` or more. A server that reports no token counts gives Edition no way to notice.
+
 ## Privacy boundary
 
 - A local embeddings server keeps article text on your machine.
-- Decisions send article titles and excerpts to the decision provider. Text generation sends titles, excerpts, and cluster context to the generation provider. With a hosted provider, that text leaves your machine.
+- Decisions send article titles and excerpts to the decision provider. Text generation sends titles, excerpts, and cluster context to the generation provider. **Compare facts** can send more of each article than a summary does: up to 4,000 characters from each source to the generation provider, and the same text to the decision provider when it checks claims. With a hosted provider, that text leaves your machine.
 - Edition does not log API keys or full request text. Error messages include the endpoint URL, the HTTP status, and at most 200 characters of the provider's error body. Usage-limit errors omit the body because providers put the account name in it.
 
 ## Vector spaces

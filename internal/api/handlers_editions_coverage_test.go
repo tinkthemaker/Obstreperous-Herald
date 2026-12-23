@@ -239,6 +239,9 @@ func TestAPIEditionsAndPreviousCoverageRoutes(t *testing.T) {
 		{http.MethodGet, fmt.Sprintf("/api/clusters/%d/previous-coverage", clusterID)},
 		{http.MethodGet, fmt.Sprintf("/api/articles/%d/previous-coverage", articleID)},
 		{http.MethodGet, fmt.Sprintf("/api/clusters/%d/comparison", clusterID)},
+		{http.MethodPost, fmt.Sprintf("/api/clusters/%d/comparison", clusterID)},
+		{http.MethodGet, "/api/settings/ai"},
+		{http.MethodPut, "/api/settings/ai"},
 	}
 	for _, route := range protected {
 		resp := authApp.request(t, route.method, route.path, "", nil)

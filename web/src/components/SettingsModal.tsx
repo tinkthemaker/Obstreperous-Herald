@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type JSX, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import type { FeedPatch } from '../api/client'
 import type {
+  AISettings,
   APIToken,
   AuthStatus,
   Category,
@@ -29,7 +30,9 @@ import type {
   UxSettings,
 } from '../lib/uxSettings'
 import { isPasskeySupported, suggestedPasskeyDeviceName } from '../lib/webauthn'
+import { AiSettingsPane } from './AiSettingsPane'
 import { FeedsSettingsPane, type FeedsSettingsPaneHandle } from './FeedsSettingsPane'
+import { PillGroup, type PillOption } from './PillGroup'
 import { SocialSettingsPane, type SocialSettingsPaneHandle } from './SocialSettingsPane'
 
 export type SettingsTab =
@@ -37,6 +40,7 @@ export type SettingsTab =
   | 'social'
   | 'ux'
   | 'prompts'
+  | 'ai'
   | 'capture'
   | 'account'
   | 'releases'
@@ -80,6 +84,8 @@ export interface SettingsModalProps {
   onLoadPrompts?: () => Promise<PromptSetting[]>
   onSavePrompt?: (key: string, prompt: string) => Promise<PromptSetting>
   onResetPrompt?: (key: string) => Promise<PromptSetting>
+  onLoadAISettings?: () => Promise<AISettings>
+  onSaveAISettings?: (patch: Partial<AISettings>) => Promise<AISettings>
   onLoadTokens?: () => Promise<APIToken[]>
   onCreateToken?: (name: string) => Promise<CreateTokenResult>
   onDeleteToken?: (id: number) => Promise<void>
@@ -91,11 +97,6 @@ export interface SettingsModalProps {
   onLogout?: () => Promise<void> | void
   onLogoutAll?: () => Promise<void> | void
   releaseNotes?: ReadonlyArray<ReleaseNoteEntry>
-}
-
-interface PillOption<T extends string> {
-  value: T
-  label: string
 }
 
 type PendingDiscardAction =
@@ -136,8 +137,6 @@ const headingClass =
   'border-b border-border-subtle bg-surface/60 px-4 py-2 text-[11px] font-semibold uppercase tracking-[0.09em] text-muted sm:px-5'
 const footerButtonClass =
   'inline-flex min-h-[44px] items-center rounded-lg px-3.5 text-[13px] font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-cobalt sm:min-h-[36px]'
-const pillClass =
-  'inline-flex min-h-[44px] items-center justify-center rounded-full border px-3.5 text-[13px] font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cobalt sm:min-h-[34px]'
 const promptButtonClass =
   'inline-flex min-h-[44px] items-center rounded-lg px-3.5 text-[13px] font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-cobalt disabled:cursor-not-allowed disabled:opacity-50 sm:min-h-[34px]'
 const promptPrimaryClass = `${promptButtonClass} bg-cobalt-fill text-white hover:bg-cobalt-fill-hover`
@@ -158,6 +157,7 @@ const TAB_IDS: Record<SettingsTab, string> = {
   social: 'settings-tab-social',
   ux: 'settings-tab-ux',
   prompts: 'settings-tab-prompts',
+  ai: 'settings-tab-ai',
   capture: 'settings-tab-capture',
   account: 'settings-tab-account',
   releases: 'settings-tab-releases',
@@ -168,6 +168,7 @@ const PANEL_IDS: Record<SettingsTab, string> = {
   social: 'settings-panel-social',
   ux: 'settings-panel-ux',
   prompts: 'settings-panel-prompts',
+  ai: 'settings-panel-ai',
   capture: 'settings-panel-capture',
   account: 'settings-panel-account',
   releases: 'settings-panel-releases',
@@ -178,6 +179,7 @@ const TAB_LABELS: Record<SettingsTab, string> = {
   social: 'Social',
   ux: 'Reading',
   prompts: 'Prompts',
+  ai: 'AI',
   capture: 'Capture',
   account: 'Account',
   releases: 'Releases',
@@ -261,37 +263,6 @@ function SwitchRow({
   )
 }
 
-function PillGroup<T extends string>({
-  label,
-  description,
-  value,
-  options,
-  onChange,
-}: {
-  label: string
-  description?: string
-  value: T
-  options: ReadonlyArray<PillOption<T>>
-  onChange: (value: T) => void
-}): JSX.Element {
-  return (
-    <div className="px-4 py-3 sm:px-5">
-      <p className="text-sm font-medium text-ink">{label}</p>
-      {description ? <p className="mt-0.5 max-w-[60ch] text-[13px] leading-[1.45] text-muted">{description}</p> : null}
-      <div role="group" aria-label={label} className="mt-2 flex flex-wrap gap-1.5">
-        {options.map((option) => (
-          <button
-            key={option.value} type="button" aria-pressed={option.value === value} onClick={() => onChange(option.value)}
-            className={`${pillClass} ${option.value === value ? 'border-cobalt/40 bg-cobalt-soft text-cobalt' : 'border-border bg-canvas text-muted hover:bg-surface-hover hover:text-ink'}`}
-          >
-            {option.label}
-          </button>
-        ))}
-      </div>
-    </div>
-  )
-}
-
 export function SettingsModal({
   open,
   settings,
@@ -321,6 +292,8 @@ export function SettingsModal({
   onLoadPrompts,
   onSavePrompt,
   onResetPrompt,
+  onLoadAISettings,
+  onSaveAISettings,
   onLoadTokens,
   onCreateToken,
   onDeleteToken,
@@ -338,6 +311,7 @@ export function SettingsModal({
   )
   const hasSocialTab = Boolean(onLoadSocialSources)
   const hasPromptsTab = Boolean(onLoadPrompts)
+  const hasAITab = Boolean(onLoadAISettings && onSaveAISettings)
   const hasCaptureTab = Boolean(onLoadTokens)
   const hasAccountTab = Boolean(onLoadPasskeys || onLogout)
   const hasReleasesTab = Boolean(releaseNotes && releaseNotes.length > 0)
@@ -348,11 +322,12 @@ export function SettingsModal({
     if (hasSocialTab) tabs.push('social')
     tabs.push('ux')
     if (hasPromptsTab) tabs.push('prompts')
+    if (hasAITab) tabs.push('ai')
     if (hasCaptureTab) tabs.push('capture')
     if (hasAccountTab) tabs.push('account')
     if (hasReleasesTab) tabs.push('releases')
     return tabs
-  }, [hasFeedsTab, hasSocialTab, hasPromptsTab, hasCaptureTab, hasAccountTab, hasReleasesTab])
+  }, [hasFeedsTab, hasSocialTab, hasPromptsTab, hasAITab, hasCaptureTab, hasAccountTab, hasReleasesTab])
 
   const dialogRef = useRef<HTMLDivElement>(null)
   const feedsPaneRef = useRef<FeedsSettingsPaneHandle>(null)
@@ -1041,8 +1016,8 @@ export function SettingsModal({
               ) : activeTab === 'prompts' ? (
                 <div className="mx-auto w-full max-w-2xl space-y-3.5 px-4 py-4 sm:px-5">
                   <p className="rounded-lg border border-border-subtle bg-surface/60 px-3.5 py-3 text-[13px] leading-[1.45] text-muted">
-                    Changes apply to the next generated story overview, Front Page edition, or topic
-                    refresh. Existing summaries keep their current text until regenerated.
+                    Changes apply to the next generated story overview, Front Page edition, topic
+                    refresh, or comparison. Existing summaries keep their current text until regenerated.
                   </p>
                   {isOffline ? (
                     <p role="status" className="rounded-lg border border-border-subtle bg-surface/60 px-3.5 py-3 text-[13px] leading-[1.45] text-muted">
@@ -1085,6 +1060,8 @@ export function SettingsModal({
                     )
                   })}
                 </div>
+              ) : activeTab === 'ai' && onLoadAISettings && onSaveAISettings ? (
+                <AiSettingsPane isOffline={isOffline} onLoad={onLoadAISettings} onSave={onSaveAISettings} />
               ) : activeTab === 'capture' ? (
                 <div className="mx-auto w-full max-w-2xl space-y-3.5 px-4 py-4 sm:px-5">
                   {isOffline ? <p role="status" className="rounded-lg border border-border-subtle bg-surface/60 px-3.5 py-3 text-[13px] leading-[1.45] text-muted">Connect to the server to manage API tokens.</p> : null}

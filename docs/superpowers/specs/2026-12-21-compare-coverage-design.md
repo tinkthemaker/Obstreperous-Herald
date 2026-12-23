@@ -1,7 +1,7 @@
 # Design Spec: Compare Coverage and Independent Source Counts
 
 **Date:** 2026-12-21
-**Status:** Revision 4. Phases 1 (independent source counts) and 2 (compare panel with headlines) are built. The AI comparison is not.
+**Status:** Revision 5. Phases 1 (independent source counts), 2 (compare panel with headlines), and 3 (AI comparison) are built. Ranking (phase 4) waits for the accuracy check in section 3.6.
 **Scope:** Two additions to story clusters: a count of how many sources did their own reporting, and an on-demand panel that compares what those sources say.
 
 ### Changes in revision 2
@@ -37,6 +37,25 @@ Made while building phase 2:
 - **Social feeds (section 4.7):** unrelated links from one social feed are listed together, because they count as one source.
 - **Action row (section 6):** labels follow the card's width instead of the window's, because the row already overflowed at 768px with the sidebar open.
 - **Response fields (section 4.7):** `GET` returns only what phase 2 can fill in. Phase 3 adds the fields that describe a stored comparison.
+
+### Changes in revision 5
+
+Made while building phase 3:
+
+- **Grouping first (section 4.7):** `POST` groups any ungrouped sources before comparing, because two ungrouped copies would count as sources that agree. If they turn out to be one source, no AI call is made.
+- **Whose text (section 4.3):** the text of a page that a post links to is never sent as that post's own text.
+- **Conflicts (section 4.5):** a source quoted for more than one position reports them all, so it is not counted for any of them.
+- **Statements (section 4.5):** a statement with a link or markup is dropped, and so is one over 200 characters. The prompt asks for 160 to leave room.
+- **Quotes (section 4.5):** a quote must start and end between words, so "legal to sell" does not match "illegal to sell". In scripts written without spaces, two characters count as a word.
+- **Reading a stored comparison (section 4.8):** the support rules are reapplied with the current source groups, so two sources that turn out to be copies no longer count as agreeing.
+- **Single-source check (section 4.7):** `single_source_skipped` says whether the check was `off` or `unavailable`. Turning the setting on marks a comparison made without it outdated. Turning it off hides the section at once.
+- **Compared sources (section 4.7):** `comparison.sources` lists the compared articles and whether each text was a summary or cut short.
+- **Text limit (section 4.6):** the maximum is 32,000, because 8 sources of 4,000 characters cannot use more. Changing the limit marks a comparison outdated only when different text would be sent.
+- **Silently cut input (section 4.6):** current Ollama versions cut long input to about half the context window, which the 6-characters rule catches. Older ones cut it to exactly the window, so a reported count of 2,048 or more that is a multiple of 1,024 and below 1 token per 4 characters also counts as cut.
+- **Lost connections (section 4.7):** when a proxy or the network gives up first, the next attempt looks for a finished comparison before asking for a new one. Stopping the server stops comparisons in progress.
+- **Service worker (section 4.9):** comparisons are not kept in the API cache, because an older cached reply could replace a newer comparison.
+- **Errors (section 4.7):** 422 when the text does not fit the model, 502 when the provider fails or replies with something unusable, and 504 after 3 minutes. An earlier comparison is kept in every case.
+- **Known limit (section 4.5):** when every statement a model returns fails the checks, the panel says no clear differences were found. The server log records how many were returned and kept.
 
 ## 1. Intent
 
@@ -288,7 +307,7 @@ The decider is the small yes/no model Edition already calls for topic and story 
 **Settings**, under Settings, then AI:
 
 - **Check "only one reports" claims**, on by default. When off, the single-source section is hidden and a comparison costs 1 request.
-- **Comparison text limit**, 32,000 characters by default, minimum 8,000. Lower it for models with a small context window.
+- **Comparison text limit**, 32,000 characters by default, minimum 8,000, maximum 32,000. Lower it for models with a small context window.
 
 **Models with a small context window.** About 32,000 characters is roughly 8,000 tokens before the prompt and output. Many local models run with less.
 
@@ -314,12 +333,13 @@ The decider is the small yes/no model Edition already calls for topic and story 
   "comparison": null,
   "shortened": false,
   "single_source_checked": true,
+  "single_source_skipped": "off | unavailable, absent when checked",
   "new_source_count": 0,
   "generated_at": null
 }
 ```
 
-- Phase 2 returns `cluster_id`, `status` (`none` or `same_text`), `independent_source_count`, and `groups`. Phase 3 adds the rest.
+- `GET /api/settings/ai` returns `check_single_source` and `comparison_text_limit`. `PUT` changes the ones it is given.
 - `independent_source_count` is null while any source in the story is waiting to be grouped.
 - Both routes require authentication and send `Cache-Control: no-store`.
 - `POST` returns 503 when AI is not configured and 404 for an unknown cluster.
@@ -341,7 +361,7 @@ CREATE TABLE story_comparisons (
 );
 ```
 
-`input_hash` covers the compared article IDs, their text, the prompt, the model, and the comparison text limit. If it no longer matches, the status is `outdated`. Keep showing the old comparison with **"2 new sources since this comparison"** and an **Update** button. Never regenerate automatically.
+`input_hash` covers the compared article IDs, the text sent for each, the prompt, and the model. If it no longer matches, the status is `outdated`. Keep showing the old comparison with **"2 new sources since this comparison"** and an **Update** button. Never regenerate automatically.
 
 If retention deletes a cited article, drop its evidence when reading the comparison and reapply the support rules from section 4.5.
 
@@ -374,7 +394,7 @@ Each phase is useful on its own and ships as a separate PR.
 |---|---|---|
 | 1 (built) | Source groups, count, labels, sync fields, sweep, near-miss logging, and the report command | Nothing |
 | 2 (built) | Compare panel with headlines and reprints, `GET` route, and offline support | Phase 1 |
-| 3 | AI comparison, output checks, cost and context handling, settings, `POST` route, prompt setting, and CLI command | Phase 2 |
+| 3 (built) | AI comparison, output checks, cost and context handling, settings, `POST` route, prompt setting, and CLI command | Phase 2 |
 | 4 | Ranking uses the independent count | Phase 1 and a passed accuracy check |
 
 The job queue fixes this spec depended on have landed (`010_job_retries.sql`), so articles whose AI jobs fail during an outage are retried and grouped. The shared rank formula has also landed, so phase 4 changes one function's input.
@@ -407,7 +427,7 @@ Fixtures are synthetic text written for the tests. The real articles from sectio
 - Reported input tokens below 1 per 6 characters sent store nothing and show the context error.
 - An article containing instructions to the model cannot add an unsupported statement or a link.
 - `GET` never calls the AI client. Two simultaneous `POST` requests make one generation.
-- A changed article, prompt, model, or text limit marks the result outdated without regenerating it.
+- A changed article, prompt, or model, or a text limit that changes what is sent, marks the result outdated without regenerating it.
 
 **Interface**
 

@@ -89,6 +89,9 @@ export interface ReaderStore {
   loadingComparisonIds: Record<number, boolean>
   comparisonErrorsById: Record<number, string>
   loadComparison: (clusterId: number) => Promise<void>
+  generatingComparisonIds: Record<number, boolean>
+  generateErrorsById: Record<number, string>
+  generateComparison: (clusterId: number) => Promise<void>
   loadStoryVoices: (kind: 'cluster' | 'article', id: number, refresh?: boolean) => Promise<StoryVoicesSummary>
   muteSocialAccount: (accountId: number) => Promise<boolean>
   unmuteSocialAccount: (accountId: number) => Promise<boolean>

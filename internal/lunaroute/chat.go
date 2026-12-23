@@ -47,7 +47,8 @@ type chatError struct {
 }
 
 type chatResponse struct {
-	Error   *chatError `json:"error"`
+	Error   *chatError      `json:"error"`
+	Usage   json.RawMessage `json:"usage"`
 	Choices []struct {
 		FinishReason string     `json:"finish_reason"`
 		Error        *chatError `json:"error"`
@@ -60,11 +61,18 @@ type chatResponse struct {
 // GenerateJSON asks a chat model for JSON and decodes its reply into out. When
 // out is nil, it only checks that the reply is valid JSON.
 func (c *ChatClient) GenerateJSON(ctx context.Context, model, instructions, input string, out any) error {
-	text, err := c.complete(ctx, model, instructions, input)
+	_, err := c.GenerateJSONWithUsage(ctx, model, instructions, input, out)
+	return err
+}
+
+// GenerateJSONWithUsage is GenerateJSON plus the token usage the provider
+// reported. Usage is returned with a decode error too.
+func (c *ChatClient) GenerateJSONWithUsage(ctx context.Context, modelName, instructions, input string, out any) (model.TokenUsage, error) {
+	text, usage, err := c.complete(ctx, modelName, instructions, input)
 	if err != nil {
-		return err
+		return usage, err
 	}
-	return c.client.decodeModelJSON(text, out)
+	return usage, c.client.decodeModelJSON(text, out)
 }
 
 // Decide asks a chat model for the probability that each prompt is true of
@@ -99,38 +107,44 @@ func (c *ChatClient) Decide(ctx context.Context, model, state string, prompts ma
 	return probabilities, nil
 }
 
-// complete sends one system and one user message and returns the reply text.
-func (c *ChatClient) complete(ctx context.Context, model, instructions, input string) (string, error) {
+// complete sends one system and one user message and returns the reply text and
+// the token usage the provider reported.
+func (c *ChatClient) complete(ctx context.Context, modelName, instructions, input string) (string, model.TokenUsage, error) {
 	var resp chatResponse
+	var usage model.TokenUsage
 	if err := c.client.postJSON(ctx, "/chat/completions", chatRequest{
-		Model: model,
+		Model: modelName,
 		Messages: []chatMessage{
 			{Role: "system", Content: instructions},
 			{Role: "user", Content: input},
 		},
 	}, &resp); err != nil {
-		return "", err
+		return "", usage, err
 	}
+	usage.InputTokens = reportedTokens(resp.Usage, "prompt_tokens")
 	if resp.Error != nil {
-		return "", c.replyError(resp.Error)
+		return "", usage, c.replyError(resp.Error)
 	}
 	if len(resp.Choices) == 0 {
-		return "", c.client.errorf("/chat/completions response has no choices")
+		return "", usage, c.client.errorf("/chat/completions response has no choices")
 	}
 	choice := resp.Choices[0]
 	if choice.Error != nil {
-		return "", c.replyError(choice.Error)
+		return "", usage, c.replyError(choice.Error)
 	}
 	if choice.FinishReason == "length" {
-		return "", c.client.errorf("model stopped at its output limit before finishing its reply")
+		return "", usage, c.client.errorf("model stopped at its output limit before finishing its reply")
 	}
-	return stripThinking(chatContentText(choice.Message.Content)), nil
+	return stripThinking(chatContentText(choice.Message.Content)), usage, nil
 }
 
 // replyError describes a failure that a gateway reported inside an HTTP 200
 // response, as OpenRouter does when the upstream provider fails.
 func (c *ChatClient) replyError(e *chatError) error {
 	err := c.client.errorf("/chat/completions failed: code %s: %s", e.Code, errorBodySnippet([]byte(e.Message)))
+	if saysInputTooLong(string(e.Code) + " " + e.Message) {
+		return &inputTooLongError{err: err}
+	}
 	var status int
 	if json.Unmarshal(e.Code, &status) == nil && isTransientStatus(status) {
 		return &model.TransientError{Err: err}

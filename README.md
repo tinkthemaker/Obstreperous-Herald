@@ -157,6 +157,7 @@ From a fresh checkout, run `npm --prefix web ci` and `make build`. Edition's sin
 ./edition save https://example.com/post --note "Read tonight" --tags research
 ./edition edition latest
 ./edition coverage cluster 7
+./edition compare 7 --generate
 ./edition schema
 ./edition agent-guide
 
@@ -174,7 +175,7 @@ From a fresh checkout, run `npm --prefix web ci` and `make build`. Edition's sin
 ./edition version
 ```
 
-- **HTTP commands** (`auth`, `health`, `save`, `saved`, `edition`, `stream`, `search`, `article`, `cluster`, `feedback`, `coverage`, `feeds`, `topics`, `prompts`, `schema`, `agent-guide`): drive a running Edition server over HTTP with Bearer token auth or RFC 8628 device login (`edition auth login`), deterministic exit codes (`0` ok, `1` runtime, `2` usage, `3` auth, `4` not found, `5` unreachable), compact-by-default JSON/NDJSON output, `--fields` projection, stdin batch IDs, and `--dry-run` previews on destructive or bulk actions. Run `edition <command> --help` for examples.
+- **HTTP commands** (`auth`, `health`, `save`, `saved`, `edition`, `stream`, `search`, `article`, `cluster`, `feedback`, `coverage`, `compare`, `feeds`, `topics`, `prompts`, `schema`, `agent-guide`): drive a running Edition server over HTTP with Bearer token auth or RFC 8628 device login (`edition auth login`), deterministic exit codes (`0` ok, `1` runtime, `2` usage, `3` auth, `4` not found, `5` unreachable), compact-by-default JSON/NDJSON output, `--fields` projection, stdin batch IDs, and `--dry-run` previews on destructive or bulk actions. Run `edition <command> --help` for examples.
 - **`import-opml`**: reads subscriptions from a local file or standard input (`-`) into the configured Edition database. Its JSON count includes new and reactivated feeds.
 - **`import-freshrss`**: Imports categories, feeds, articles, read state, and starred favorites from a FreshRSS SQLite database, then enqueues embedding and clustering jobs for recent entries.
 - **`recluster`**: Re-runs story clustering and/or topic discovery across the specified lookback window.

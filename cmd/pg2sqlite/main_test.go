@@ -268,6 +268,7 @@ var derivedSQLiteTables = map[string]bool{
 	"article_embedding_stats": true, // rebuilt from article_embeddings
 	"schema_migrations":       true, // migration bookkeeping
 	"prompt_overrides":        true, // SQLite-only settings; Postgres has no source rows
+	"story_comparisons":       true, // SQLite-only AI output; Postgres has no source rows
 	"api_tokens":              true, // SQLite-only API tokens; Postgres has no source rows
 	"app_settings":            true, // SQLite-only settings; Postgres has no source rows
 	"users":                   true, // SQLite-only accounts; Postgres has no source rows
