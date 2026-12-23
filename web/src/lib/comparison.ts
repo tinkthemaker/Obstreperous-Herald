@@ -1,4 +1,10 @@
-import type { Article, ClusterComparison, StreamItem } from '../api/types'
+import type {
+  Article,
+  ClusterComparison,
+  ComparisonResult,
+  ComparisonStatement,
+  StreamItem,
+} from '../api/types'
 
 /** One source group: the article that stands for it and those that repeat it. */
 export interface HeadlineGroup {
@@ -141,6 +147,33 @@ export function headlineGroups(
     })
     .sort((a, b) => byPublished(a.article, b.article))
   return { groups, independentSources }
+}
+
+/**
+ * Keeps what the loaded articles still support. The server can compare articles
+ * that joined the story after this page loaded it.
+ */
+export function supportedByArticles(
+  result: ComparisonResult,
+  articles: Article[],
+): { result: ComparisonResult; incomplete: boolean } {
+  const known = new Set(articles.map((article) => article.id))
+  let incomplete = false
+  const keep = (statements: ComparisonStatement[], needed: number): ComparisonStatement[] =>
+    statements.flatMap((statement) => {
+      const evidence = statement.evidence.filter(({ article_id }) => known.has(article_id))
+      if (evidence.length < statement.evidence.length) incomplete = true
+      return evidence.length >= needed ? [{ ...statement, evidence }] : []
+    })
+  const supported: ComparisonResult = {
+    ...result,
+    shared: keep(result.shared, 2),
+    single_source: keep(result.single_source, 1),
+    conflicts: result.conflicts
+      .map((conflict) => ({ ...conflict, positions: keep(conflict.positions, 1) }))
+      .filter((conflict) => conflict.positions.length >= 2),
+  }
+  return { result: supported, incomplete }
 }
 
 const NAMES = new Intl.ListFormat('en', { style: 'long', type: 'conjunction' })

@@ -29,14 +29,21 @@ type ComparisonService struct {
 	ai      ComparisonAI
 	grouper sourceRegrouper
 
-	mu   sync.Mutex
-	runs map[int64]*comparisonRun
+	// base ends when Shutdown is called, which stops every run.
+	base context.Context
+	stop context.CancelFunc
+	wg   sync.WaitGroup
+
+	mu      sync.Mutex
+	runs    map[int64]*comparisonRun
+	stopped bool
 }
 
 // NewComparisonService returns a ComparisonService backed by d. It cannot
 // generate comparisons until WithAI gives it a model.
 func NewComparisonService(d *db.DB) *ComparisonService {
-	return &ComparisonService{db: d, runs: make(map[int64]*comparisonRun)}
+	base, stop := context.WithCancel(context.Background())
+	return &ComparisonService{db: d, base: base, stop: stop, runs: make(map[int64]*comparisonRun)}
 }
 
 // WithAI lets the service generate comparisons.

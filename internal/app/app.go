@@ -106,6 +106,7 @@ type App struct {
 	Editions         *service.EditionService
 	Coverage         *service.CoverageService
 	PromptService    *service.PromptService
+	Comparisons      *service.ComparisonService
 	Social           *service.SocialService
 	Retention        *service.RetentionService
 	Search           *service.SearchService
@@ -401,6 +402,7 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 		Editions:         editionService,
 		Coverage:         coverageService,
 		PromptService:    promptService,
+		Comparisons:      comparisonService,
 		Social:           socialService,
 		Retention:        retentionService,
 		Search:           searchService,
@@ -900,10 +902,14 @@ func (a *App) RunServer(ctx context.Context) error {
 	case err := <-serverErr:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			cancel()
+			a.Comparisons.Shutdown()
 			wg.Wait()
 			return fmt.Errorf("app: serve HTTP: %w", err)
 		}
 	}
+
+	// Requests waiting for a comparison would hold up the HTTP shutdown.
+	a.Comparisons.Shutdown()
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer shutdownCancel()

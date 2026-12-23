@@ -2,7 +2,7 @@ import { useCallback, useRef, useState } from 'react'
 import { ApiError, apiClient } from '../api/client'
 import type { ClusterComparison } from '../api/types'
 import type { OfflineStore } from '../lib/offlineStore'
-import { describeError, isBrowserOffline } from './helpers'
+import { describeError, isBrowserOffline, isGatewayError } from './helpers'
 
 export interface ComparisonsResult {
   comparisonsById: Record<number, ClusterComparison>
@@ -29,6 +29,7 @@ function without<T>(record: Record<number, T>, id: number): Record<number, T> {
  * but an error from the server is always reported so it can be retried.
  */
 export function useComparisons(offlineStore: OfflineStore): ComparisonsResult {
+  const latestRef = useRef(new Map<number, ClusterComparison>())
   const [comparisonsById, setComparisons] = useState<Record<number, ClusterComparison>>({})
   const [loadingComparisonIds, setLoading] = useState<Record<number, boolean>>({})
   const [comparisonErrorsById, setErrors] = useState<Record<number, string>>({})
@@ -37,12 +38,29 @@ export function useComparisons(offlineStore: OfflineStore): ComparisonsResult {
   const generatingRef = useRef(new Set<number>())
   /** Counts finished generations, so an older reply cannot replace one. */
   const generatedRef = useRef(new Map<number, number>())
+  /**
+   * Attempts that failed, with when the comparison they were to replace was
+   * made. After a lost connection the server may still finish.
+   */
+  const failedRef = useRef(new Map<number, { replaces: string | null; lost: boolean }>())
   const inFlightRef = useRef(new Set<number>())
   /** Asked for again while loading, because the story or connection changed. */
   const repeatRef = useRef(new Set<number>())
   const shownRef = useRef(new Set<number>())
   // Signing out starts a new session, and late replies belong to the old one.
   const sessionRef = useRef(0)
+
+  const show = useCallback((comparison: ClusterComparison) => {
+    const clusterId = comparison.cluster_id
+    latestRef.current.set(clusterId, comparison)
+    shownRef.current.add(clusterId)
+    setComparisons((prev) => ({ ...prev, [clusterId]: comparison }))
+    const failed = failedRef.current.get(clusterId)
+    if (failed && failed.replaces !== (comparison.generated_at ?? null)) {
+      failedRef.current.delete(clusterId)
+      setGenerateErrors((prev) => without(prev, clusterId))
+    }
+  }, [])
 
   const loadComparison = useCallback(
     async (clusterId: number) => {
@@ -56,10 +74,7 @@ export function useComparisons(offlineStore: OfflineStore): ComparisonsResult {
       setLoading((prev) => ({ ...prev, [clusterId]: true }))
       try {
         const saved = await offlineStore.loadComparison(clusterId)
-        if (saved && current()) {
-          shownRef.current.add(clusterId)
-          setComparisons((prev) => (prev[clusterId] ? prev : { ...prev, [clusterId]: saved }))
-        }
+        if (saved && current() && !latestRef.current.has(clusterId)) show(saved)
         if (!current()) return
         do {
           repeatRef.current.delete(clusterId)
@@ -70,13 +85,8 @@ export function useComparisons(offlineStore: OfflineStore): ComparisonsResult {
             const comparison = await apiClient.getClusterComparison(clusterId)
             if (!current()) return
             if (generatedRef.current.get(clusterId) !== generated) continue
-            shownRef.current.add(clusterId)
-            setComparisons((prev) => ({ ...prev, [clusterId]: comparison }))
+            show(comparison)
             void offlineStore.saveComparison(comparison)
-            // A comparison can finish after the connection to it was lost.
-            if (comparison.status === 'ready') {
-              setGenerateErrors((prev) => without(prev, clusterId))
-            }
           } catch (err) {
             if (!current()) return
             const answered = err instanceof ApiError
@@ -94,7 +104,7 @@ export function useComparisons(offlineStore: OfflineStore): ComparisonsResult {
         }
       }
     },
-    [offlineStore],
+    [offlineStore, show],
   )
 
   const generateComparison = useCallback(
@@ -105,21 +115,31 @@ export function useComparisons(offlineStore: OfflineStore): ComparisonsResult {
       generatingRef.current.add(clusterId)
       setGenerating((prev) => ({ ...prev, [clusterId]: true }))
       setGenerateErrors((prev) => without(prev, clusterId))
+      const failed = failedRef.current.get(clusterId)
+      const replaces = failed
+        ? failed.replaces
+        : (latestRef.current.get(clusterId)?.generated_at ?? null)
       try {
-        const comparison = await apiClient.generateClusterComparison(clusterId)
+        // Do not pay twice for a comparison that finished after all.
+        let comparison = failed?.lost ? await apiClient.getClusterComparison(clusterId) : null
         if (!current()) return
+        if (!comparison || (comparison.generated_at ?? null) === replaces) {
+          comparison = await apiClient.generateClusterComparison(clusterId)
+          if (!current()) return
+        }
+        failedRef.current.delete(clusterId)
         generatedRef.current.set(clusterId, (generatedRef.current.get(clusterId) ?? 0) + 1)
-        shownRef.current.add(clusterId)
-        setComparisons((prev) => ({ ...prev, [clusterId]: comparison }))
+        show(comparison)
         void offlineStore.saveComparison(comparison)
       } catch (err) {
         if (!current()) return
-        const answered = err instanceof ApiError
+        const answered = err instanceof ApiError && !isGatewayError(err)
+        failedRef.current.set(clusterId, { replaces, lost: !answered })
         setGenerateErrors((prev) => ({
           ...prev,
           [clusterId]: answered
             ? describeError(err, 'compare these sources')
-            : 'The connection was lost. The server may still finish this comparison, so try again in a moment.',
+            : 'The connection was lost, but the server may still finish this comparison. Try again in a moment.',
         }))
         if (!answered) void loadComparison(clusterId)
       } finally {
@@ -129,7 +149,7 @@ export function useComparisons(offlineStore: OfflineStore): ComparisonsResult {
         }
       }
     },
-    [offlineStore, loadComparison],
+    [offlineStore, loadComparison, show],
   )
 
   const resetComparisons = useCallback(() => {
@@ -139,6 +159,8 @@ export function useComparisons(offlineStore: OfflineStore): ComparisonsResult {
     shownRef.current.clear()
     generatingRef.current.clear()
     generatedRef.current.clear()
+    failedRef.current.clear()
+    latestRef.current.clear()
     setGenerating({})
     setGenerateErrors({})
     setComparisons({})

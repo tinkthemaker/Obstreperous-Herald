@@ -26,9 +26,18 @@ type responseOutputItem struct {
 
 type responsesResponse struct {
 	Output []responseOutputItem `json:"output"`
-	Usage  struct {
-		InputTokens int `json:"input_tokens"`
-	} `json:"usage"`
+	Usage  json.RawMessage      `json:"usage"`
+}
+
+// reportedTokens reads one count from a reply's usage object. Usage is only a
+// hint and servers vary, so anything unexpected counts as not reported.
+func reportedTokens(usage json.RawMessage, field string) int {
+	var fields map[string]json.RawMessage
+	var count float64
+	if json.Unmarshal(usage, &fields) != nil || json.Unmarshal(fields[field], &count) != nil || count < 0 {
+		return 0
+	}
+	return int(count)
 }
 
 // GenerateJSON asks a full LLM for JSON and decodes the text content of its
@@ -57,7 +66,7 @@ func (c *Client) GenerateJSONWithUsage(ctx context.Context, modelName, instructi
 	if err := json.Unmarshal(body, &resp); err != nil {
 		return usage, c.errorf("decode /responses response: %w", err)
 	}
-	usage.InputTokens = resp.Usage.InputTokens
+	usage.InputTokens = reportedTokens(resp.Usage, "input_tokens")
 
 	var text strings.Builder
 	for _, item := range resp.Output {

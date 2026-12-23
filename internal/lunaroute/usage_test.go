@@ -43,6 +43,23 @@ func TestGenerateJSONReportsUsage(t *testing.T) {
 	}
 }
 
+func TestUnusualUsageDoesNotFailTheReply(t *testing.T) {
+	for usage, want := range map[string]int{`[]`: 0, `null`: 0, `"n/a"`: 0, `{}`: 0,
+		`{"input_tokens":null,"prompt_tokens":null}`: 0, `{"input_tokens":"9","prompt_tokens":"9"}`: 0,
+		`{"input_tokens":812.0,"prompt_tokens":812.0}`: 812} {
+		clients := newUsageTestClients(t, func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, `{"output":[{"type":"message","content":[{"type":"output_text","text":"{}"}]}],
+				"choices":[{"finish_reason":"stop","message":{"content":"{}"}}],"usage":`+usage+`}`)
+		})
+		for name, client := range clients {
+			got, err := client.GenerateJSONWithUsage(context.Background(), "m", "i", "x", nil)
+			if err != nil || got.InputTokens != want {
+				t.Errorf("%s, usage %s: tokens = %d, err = %v; want %d", name, usage, got.InputTokens, err, want)
+			}
+		}
+	}
+}
+
 func TestInputTooLongErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

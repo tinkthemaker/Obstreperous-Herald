@@ -47,10 +47,8 @@ type chatError struct {
 }
 
 type chatResponse struct {
-	Error *chatError `json:"error"`
-	Usage struct {
-		PromptTokens int `json:"prompt_tokens"`
-	} `json:"usage"`
+	Error   *chatError      `json:"error"`
+	Usage   json.RawMessage `json:"usage"`
 	Choices []struct {
 		FinishReason string     `json:"finish_reason"`
 		Error        *chatError `json:"error"`
@@ -123,7 +121,7 @@ func (c *ChatClient) complete(ctx context.Context, modelName, instructions, inpu
 	}, &resp); err != nil {
 		return "", usage, err
 	}
-	usage.InputTokens = resp.Usage.PromptTokens
+	usage.InputTokens = reportedTokens(resp.Usage, "prompt_tokens")
 	if resp.Error != nil {
 		return "", usage, c.replyError(resp.Error)
 	}

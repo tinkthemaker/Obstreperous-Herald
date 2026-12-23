@@ -186,7 +186,7 @@ describe('useComparisons', () => {
     vi.spyOn(apiClient, 'generateClusterComparison').mockRejectedValue(new TypeError('Failed to fetch'))
     vi.spyOn(apiClient, 'getClusterComparison')
       .mockResolvedValueOnce(comparison(7, 2))
-      .mockResolvedValueOnce({ ...comparison(7, 2), status: 'ready' })
+      .mockResolvedValueOnce({ ...comparison(7, 2), status: 'ready', generated_at: '2026-12-22T01:00:00Z' })
     const { result } = renderHook(() => useComparisons(createMemoryOfflineStore()))
     await act(async () => {
       await result.current.generateComparison(7)
@@ -195,6 +195,37 @@ describe('useComparisons', () => {
     expect(result.current.generateErrorsById[7]).toContain('The connection was lost')
     await act(() => result.current.loadComparison(7))
     expect(result.current.comparisonsById[7]?.status).toBe('ready')
+    expect(result.current.generateErrorsById).toEqual({})
+  })
+
+  it.each([
+    ['a proxy timeout', new ApiError(504, 'HTTP 504')],
+    ['a lost connection', new TypeError('Failed to fetch')],
+  ])('does not pay twice after %s', async (_name, failure) => {
+    const old: ClusterComparison = { ...comparison(7, 2), status: 'outdated', generated_at: '2026-12-22T01:00:00Z' }
+    const finished: ClusterComparison = { ...old, status: 'ready', generated_at: '2026-12-22T02:00:00Z' }
+    const get = vi.spyOn(apiClient, 'getClusterComparison').mockResolvedValue(old)
+    const generate = vi.spyOn(apiClient, 'generateClusterComparison').mockRejectedValueOnce(failure)
+    const { result } = renderHook(() => useComparisons(createMemoryOfflineStore()))
+    await act(() => result.current.loadComparison(7))
+    await act(async () => {
+      await result.current.generateComparison(7)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(result.current.generateErrorsById[7]).toContain('The connection was lost')
+
+    // Still running: ask again, which joins the run on the server.
+    generate.mockRejectedValueOnce(failure)
+    await act(async () => {
+      await result.current.generateComparison(7)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+    expect(generate).toHaveBeenCalledTimes(2)
+
+    get.mockResolvedValue(finished)
+    await act(() => result.current.generateComparison(7))
+    expect(generate).toHaveBeenCalledTimes(2)
+    expect(result.current.comparisonsById[7]).toEqual(finished)
     expect(result.current.generateErrorsById).toEqual({})
   })
 

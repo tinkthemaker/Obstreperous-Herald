@@ -21,6 +21,14 @@ export function describeError(error: unknown, action: string): string {
   return `Couldn't ${action}. Please try again.`
 }
 
+/**
+ * Whether the reply came from something between here and Edition, such as a
+ * proxy that stopped waiting. Edition's own errors always say what is wrong.
+ */
+export function isGatewayError(error: unknown): boolean {
+  return error instanceof ApiError && error.status >= 502 && /^HTTP \d+$/.test(error.message)
+}
+
 export function defaultFilterForScope(scope: StreamScope): StreamFilter {
   return scope === 'feed' || scope === 'frontpage' || scope === 'saved'
     ? 'all'

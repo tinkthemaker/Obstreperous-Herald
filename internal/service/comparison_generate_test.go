@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -249,7 +250,7 @@ func TestGenerateComparisonDropsUnsupportedStatements(t *testing.T) {
 			st("<b>Bold</b> claim", inquiryA, inquiryB),
 			st(strings.Repeat("long ", 41), inquiryA, inquiryB),
 			st("  **Kept**\n statement ", inquiryA, inquiryB),
-			`{"text":"String ID","evidence":[{"article_id":"`+fmt.Sprint(a)+`","quote":"opened a formal inquiry on Monday"},`+inquiryB+`]}`,
+			fmt.Sprintf(`{"text":"String ID","evidence":[{"article_id":"%d","quote":"opened a formal inquiry on Monday"},%s]}`, a, inquiryB),
 			`{"text":"No evidence"}`,
 		},
 		[]string{
@@ -473,6 +474,11 @@ func TestGenerateComparisonTooLong(t *testing.T) {
 			if !errors.Is(err, service.ErrComparisonContext) || story.storedRows(t) != 0 {
 				t.Errorf("err = %v, %d stored", err, story.storedRows(t))
 			}
+			// Older Ollama versions fill the window exactly.
+			story.llm.usage = 2048
+			if _, err := story.service.GenerateClusterComparison(context.Background(), story.cluster); !errors.Is(err, service.ErrComparisonContext) {
+				t.Errorf("err for a filled window = %v", err)
+			}
 			story.llm.reply, story.llm.usage = `{"shared":[]}`, 2600
 			if got := story.generate(t); got.Status != "ready" {
 				t.Errorf("status with full usage = %q", got.Status)
@@ -518,7 +524,7 @@ func TestComparisonOutdated(t *testing.T) {
 			s.service = service.NewComparisonService(s.d).WithAI(service.ComparisonAI{LLM: s.llm, LLMModel: "other"})
 		},
 		"text limit": func(t *testing.T, s *comparisonStory) {
-			limit := 16000
+			limit := 8000
 			if _, err := service.NewAISettingsService(s.d).UpdateAISettings(ctx, service.AISettingsPatch{ComparisonTextLimit: &limit}); err != nil {
 				t.Fatal(err)
 			}
@@ -533,7 +539,8 @@ func TestComparisonOutdated(t *testing.T) {
 	}
 	for _, name := range slices.Sorted(maps.Keys(changes)) {
 		t.Run(name, func(t *testing.T) {
-			story := newComparisonStory(t, wireText, vergeText, arsText)
+			// 8,000 characters for 3 sources cuts the first one.
+			story := newComparisonStory(t, wireText+strings.Repeat(" filler", 500), vergeText, arsText)
 			story.llm.reply = story.usualReply()
 			story.generate(t)
 			changes[name](t, story)
@@ -550,6 +557,54 @@ func TestComparisonOutdated(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestComparisonStaysCurrentWhenTheLimitChangesNothing(t *testing.T) {
+	story := newComparisonStory(t, wireText, vergeText, arsText)
+	story.llm.reply = story.usualReply()
+	story.generate(t)
+	limit := 8000
+	if _, err := service.NewAISettingsService(story.d).UpdateAISettings(context.Background(), service.AISettingsPatch{ComparisonTextLimit: &limit}); err != nil {
+		t.Fatal(err)
+	}
+	if got := story.get(t); got.Status != "ready" {
+		t.Errorf("status = %q, want ready because the same text would be sent", got.Status)
+	}
+}
+
+func TestComparisonShutdownStopsAndWaits(t *testing.T) {
+	story := newComparisonStory(t, wireText, vergeText, arsText)
+	llm := &blockingLLM{started: make(chan struct{})}
+	comparisons := service.NewComparisonService(story.d).WithAI(service.ComparisonAI{LLM: llm, LLMModel: "m"})
+	failed := make(chan error, 1)
+	go func() {
+		_, err := comparisons.GenerateClusterComparison(context.Background(), story.cluster)
+		failed <- err
+	}()
+	<-llm.started
+	comparisons.Shutdown()
+	if !llm.stopped.Load() {
+		t.Error("Shutdown returned while a comparison was running")
+	}
+	if err := <-failed; err == nil {
+		t.Error("the stopped comparison reported success")
+	}
+	if _, err := comparisons.GenerateClusterComparison(context.Background(), story.cluster); !errors.Is(err, service.ErrUnavailable) {
+		t.Errorf("request after shutdown err = %v, want ErrUnavailable", err)
+	}
+}
+
+// blockingLLM runs until its context ends.
+type blockingLLM struct {
+	started chan struct{}
+	stopped atomic.Bool
+}
+
+func (l *blockingLLM) GenerateJSON(ctx context.Context, _, _, _ string, _ any) error {
+	close(l.started)
+	<-ctx.Done()
+	l.stopped.Store(true)
+	return ctx.Err()
 }
 
 func TestComparisonReappliesSupportRulesOnRead(t *testing.T) {

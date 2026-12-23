@@ -655,6 +655,11 @@ function Reader({
     comparedRef.current = compared
   }, [items, openComparisons, isOffline, loadComparison])
 
+  /** Shows what a changed setting or prompt means for the open comparisons. */
+  function reloadOpenComparisons(): void {
+    for (const id of openComparisons) void loadComparison(id)
+  }
+
   function toggleCompareFocused(): void {
     const item = items[focus.itemIndex]
     if (!item || !canCompare(item)) return
@@ -2158,10 +2163,22 @@ function Reader({
               }}
               auth={store.auth}
               onLoadPrompts={apiClient.getPrompts}
-              onSavePrompt={apiClient.updatePrompt}
-              onResetPrompt={apiClient.resetPrompt}
+              onSavePrompt={async (key, prompt) => {
+                const setting = await apiClient.updatePrompt(key, prompt)
+                reloadOpenComparisons()
+                return setting
+              }}
+              onResetPrompt={async (key) => {
+                const setting = await apiClient.resetPrompt(key)
+                reloadOpenComparisons()
+                return setting
+              }}
               onLoadAISettings={apiClient.getAISettings}
-              onSaveAISettings={apiClient.updateAISettings}
+              onSaveAISettings={async (patch) => {
+                const settings = await apiClient.updateAISettings(patch)
+                reloadOpenComparisons()
+                return settings
+              }}
               onLoadTokens={() => apiClient.listTokens()}
               onCreateToken={(name) => apiClient.createToken(name)}
               onDeleteToken={(id) => apiClient.deleteToken(id)}

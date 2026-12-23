@@ -194,7 +194,10 @@ describe('CompareFacts', () => {
 
   it('leaves out evidence from articles this device lacks', () => {
     renderFacts({ articles: articles.slice(1) })
-    expect(screen.queryByRole('region', { name: 'Only one reports' })).not.toHaveTextContent('factories')
+    // Everything here rests on the missing article, so no section is left.
+    expect(screen.queryByRole('region')).toBeNull()
+    expect(screen.queryByText(/No clear differences/)).toBeNull()
+    expect(screen.getByText(/not loaded here yet/)).toBeInTheDocument()
   })
 })
 

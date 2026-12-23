@@ -50,7 +50,10 @@ Made while building phase 3:
 - **Reading a stored comparison (section 4.8):** the support rules are reapplied with the current source groups, so two sources that turn out to be copies no longer count as agreeing.
 - **Single-source check (section 4.7):** `single_source_skipped` says whether the check was `off` or `unavailable`. Turning the setting on marks a comparison made without it outdated. Turning it off hides the section at once.
 - **Compared sources (section 4.7):** `comparison.sources` lists the compared articles and whether each text was a summary or cut short.
-- **Text limit (section 4.6):** the maximum is 32,000, because 8 sources of 4,000 characters cannot use more.
+- **Text limit (section 4.6):** the maximum is 32,000, because 8 sources of 4,000 characters cannot use more. Changing the limit marks a comparison outdated only when different text would be sent.
+- **Silently cut input (section 4.6):** current Ollama versions cut long input to about half the context window, which the 6-characters rule catches. Older ones cut it to exactly the window, so a reported count of 2,048 or more that is a multiple of 1,024 and below 1 token per 4 characters also counts as cut.
+- **Lost connections (section 4.7):** when a proxy or the network gives up first, the next attempt looks for a finished comparison before asking for a new one. Stopping the server stops comparisons in progress.
+- **Service worker (section 4.9):** comparisons are not kept in the API cache, because an older cached reply could replace a newer comparison.
 - **Errors (section 4.7):** 422 when the text does not fit the model, 502 when the provider fails or replies with something unusable, and 504 after 3 minutes. An earlier comparison is kept in every case.
 - **Known limit (section 4.5):** when every statement a model returns fails the checks, the panel says no clear differences were found. The server log records how many were returned and kept.
 
@@ -358,7 +361,7 @@ CREATE TABLE story_comparisons (
 );
 ```
 
-`input_hash` covers the compared article IDs, their text, the prompt, the model, and the comparison text limit. If it no longer matches, the status is `outdated`. Keep showing the old comparison with **"2 new sources since this comparison"** and an **Update** button. Never regenerate automatically.
+`input_hash` covers the compared article IDs, the text sent for each, the prompt, and the model. If it no longer matches, the status is `outdated`. Keep showing the old comparison with **"2 new sources since this comparison"** and an **Update** button. Never regenerate automatically.
 
 If retention deletes a cited article, drop its evidence when reading the comparison and reapply the support rules from section 4.5.
 
@@ -424,7 +427,7 @@ Fixtures are synthetic text written for the tests. The real articles from sectio
 - Reported input tokens below 1 per 6 characters sent store nothing and show the context error.
 - An article containing instructions to the model cannot add an unsupported statement or a link.
 - `GET` never calls the AI client. Two simultaneous `POST` requests make one generation.
-- A changed article, prompt, model, or text limit marks the result outdated without regenerating it.
+- A changed article, prompt, or model, or a text limit that changes what is sent, marks the result outdated without regenerating it.
 
 **Interface**
 

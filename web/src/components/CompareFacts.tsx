@@ -6,7 +6,7 @@ import type {
   ComparisonResult,
   ComparisonStatement,
 } from '../api/types'
-import { sourceName } from '../lib/comparison'
+import { sourceName, supportedByArticles } from '../lib/comparison'
 import { IconChevron } from './Icons'
 import { RetryRow } from './PreviousCoveragePanel'
 
@@ -82,14 +82,13 @@ function Statement({
   statement: ComparisonStatement
   articles: ReadonlyMap<number, Article>
   onShowSource: (articleId: number) => void
-}): JSX.Element | null {
+}): JSX.Element {
   const [open, setOpen] = useState(false)
   const quotesId = useId()
   const evidence = statement.evidence.flatMap(({ article_id, quote }) => {
     const article = articles.get(article_id)
     return article ? [{ article, quote }] : []
   })
-  if (evidence.length === 0) return null
   return (
     <li className="min-w-0 py-1.5">
       <button
@@ -164,8 +163,9 @@ function Results({
       ))}
     </ul>
   )
-  const { shared, single_source: single, conflicts } = result
-  if (shared.length + single.length + conflicts.length === 0) {
+  const { result: supported, incomplete } = supportedByArticles(result, articles)
+  const { shared, single_source: single, conflicts } = supported
+  if (!incomplete && shared.length + single.length + conflicts.length === 0) {
     return (
       <p className="mt-3 text-[13px] text-prose">
         No clear differences found in the text available.
@@ -187,6 +187,12 @@ function Results({
             </div>
           ))}
         </Section>
+      ) : null}
+      {incomplete ? (
+        <p className="mt-3 text-[13px] text-prose">
+          Some of this comparison is about articles that are not loaded here yet. Refresh to see
+          all of it.
+        </p>
       ) : null}
     </>
   )

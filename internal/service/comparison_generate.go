@@ -29,8 +29,9 @@ const (
 	// A single-source claim is dropped when another source also seems to
 	// make it.
 	comparisonElsewhereThreshold = 0.5
-	// Text runs to about 4 characters per token. Far fewer tokens than this
-	// means the server dropped part of the input.
+	// Text runs to about 4 characters per token. More than 6 means the server
+	// dropped part of the input.
+	comparisonRunesPerToken    = 4
 	comparisonMaxRunesPerToken = 6
 	// comparisonVersion changes when the same inputs would be compared
 	// differently, which marks stored comparisons outdated.
@@ -92,11 +93,17 @@ func (s *ComparisonService) GenerateClusterComparison(ctx context.Context, clust
 		return nil, ErrUnavailable
 	}
 	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return nil, ErrUnavailable
+	}
 	run := s.runs[clusterID]
 	if run == nil {
 		run = &comparisonRun{done: make(chan struct{})}
 		s.runs[clusterID] = run
+		s.wg.Add(1)
 		go func() {
+			defer s.wg.Done()
 			defer close(run.done)
 			defer func() {
 				s.mu.Lock()
@@ -110,7 +117,7 @@ func (s *ComparisonService) GenerateClusterComparison(ctx context.Context, clust
 					run.err = fmt.Errorf("compare cluster %d: panic: %v", clusterID, r)
 				}
 			}()
-			run.err = s.generate(context.WithoutCancel(ctx), clusterID)
+			run.err = s.generate(s.base, clusterID)
 		}()
 	}
 	s.mu.Unlock()
@@ -124,6 +131,16 @@ func (s *ComparisonService) GenerateClusterComparison(ctx context.Context, clust
 		return nil, run.err
 	}
 	return s.GetClusterComparison(ctx, clusterID)
+}
+
+// Shutdown stops comparisons in progress and waits for them, so that none is
+// still using the database when it closes. Later requests are refused.
+func (s *ComparisonService) Shutdown() {
+	s.mu.Lock()
+	s.stopped = true
+	s.mu.Unlock()
+	s.stop()
+	s.wg.Wait()
 }
 
 func (s *ComparisonService) generate(ctx context.Context, clusterID int64) error {
@@ -151,7 +168,7 @@ func (s *ComparisonService) generate(ctx context.Context, clusterID int64) error
 		return err
 	}
 	inputs := comparisonInputs(comparison.Groups, members, settings.ComparisonTextLimit)
-	hash := s.inputHash(inputs, prompt, settings.ComparisonTextLimit)
+	hash := s.inputHash(inputs, prompt)
 
 	started := time.Now()
 	output, err := s.askComparison(aiCtx, prompt, inputs)
@@ -201,9 +218,9 @@ func (s *ComparisonService) generate(ctx context.Context, clusterID int64) error
 		"kept", len(stored.Result.Shared)+len(stored.Result.SingleSource)+len(stored.Result.Conflicts),
 		"duration_ms", time.Since(started).Milliseconds())
 
-	// The models have been paid for, so running out of time must not lose
-	// the result.
-	storeCtx, cancelStore := context.WithTimeout(ctx, comparisonStoreTimeout)
+	// The models have been paid for, so running out of time or shutting down
+	// must not lose the result.
+	storeCtx, cancelStore := context.WithTimeout(context.WithoutCancel(ctx), comparisonStoreTimeout)
 	defer cancelStore()
 	return s.storeComparison(storeCtx, clusterID, hash, stored)
 }
@@ -293,7 +310,7 @@ func (s *ComparisonService) attachStored(ctx context.Context, comparison *model.
 	comparison.Status = model.ComparisonStatusReady
 	// Turning the check on asks for something this comparison did not do.
 	turnedOn := settings.CheckSingleSource && skipped == model.ComparisonSingleSourceOff
-	if turnedOn || hash != s.inputHash(inputs, prompt, settings.ComparisonTextLimit) {
+	if turnedOn || hash != s.inputHash(inputs, prompt) {
 		comparison.Status = model.ComparisonStatusOutdated
 		for _, group := range comparison.Groups {
 			if !slices.ContainsFunc(comparisonGroupIDs(group), func(id int64) bool {
@@ -379,9 +396,10 @@ func capComparisonInputs(inputs []comparisonInput, limit int) []comparisonInput 
 	return inputs
 }
 
-// inputHash identifies everything that shapes a comparison.
-func (s *ComparisonService) inputHash(inputs []comparisonInput, prompt string, textLimit int) string {
-	parts := []string{strconv.Itoa(comparisonVersion), s.ai.LLMModel, strconv.Itoa(textLimit), prompt}
+// inputHash identifies everything that shapes a comparison. The text limit
+// counts only through the text it leaves, because it often changes nothing.
+func (s *ComparisonService) inputHash(inputs []comparisonInput, prompt string) string {
+	parts := []string{strconv.Itoa(comparisonVersion), s.ai.LLMModel, prompt}
 	for _, input := range inputs {
 		parts = append(parts, strconv.FormatInt(input.articleID, 10), input.title, input.text)
 	}
@@ -414,7 +432,7 @@ func (s *ComparisonService) askComparison(ctx context.Context, prompt string, in
 	}
 	// A cut input often breaks the reply too, so check it before the error.
 	sent := utf8.RuneCountInString(prompt) + utf8.RuneCountInString(text.String())
-	if usage.InputTokens > 0 && usage.InputTokens*comparisonMaxRunesPerToken < sent {
+	if inputWasCut(usage.InputTokens, sent) {
 		return output, fmt.Errorf("%w: read %d tokens of %d characters", ErrComparisonContext, usage.InputTokens, sent)
 	}
 	if err != nil {
@@ -424,6 +442,18 @@ func (s *ComparisonService) askComparison(ctx context.Context, prompt string, in
 		return output, errors.New("model reply has none of the expected lists")
 	}
 	return output, nil
+}
+
+// inputWasCut reports whether a server read only part of an input of sent
+// characters. Current Ollama versions cut long input to about half the context
+// window, which leaves far too few tokens. Older ones cut it to exactly the
+// window, a multiple of 1,024.
+func inputWasCut(tokens, sent int) bool {
+	if tokens <= 0 {
+		return false
+	}
+	filledWindow := tokens >= 2048 && tokens%1024 == 0 && tokens*comparisonRunesPerToken < sent
+	return filledWindow || tokens*comparisonMaxRunesPerToken < sent
 }
 
 // onlyOneReports asks the decision model whether any other compared source

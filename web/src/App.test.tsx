@@ -1107,6 +1107,43 @@ describe('App', () => {
     expect(generated).toBe(1)
   })
 
+  it('applies a changed AI setting to an open comparison', async () => {
+    let checked = true
+    await renderLoadedApp(
+      readerRoutes({
+        'GET /api/clusters/100/comparison': () =>
+          jsonResponse({
+            cluster_id: 100,
+            status: 'ready',
+            ai_available: true,
+            compared_source_count: 2,
+            groups: [
+              { article_id: 2, text: 'full' },
+              { article_id: 3, text: 'full' },
+            ],
+            comparison: { shared: [], single_source: [], conflicts: [], sources: [] },
+            ...(checked ? {} : { single_source_skipped: 'off' }),
+          }),
+        'GET /api/settings/ai': () =>
+          jsonResponse({ check_single_source: true, comparison_text_limit: 32000 }),
+        'PUT /api/settings/ai': () => {
+          checked = false
+          return jsonResponse({ check_single_source: false, comparison_text_limit: 32000 })
+        },
+      }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Compare' }))
+    const panel = screen.getByRole('region', { name: 'Compare coverage' })
+    expect(await within(panel).findByText(/No clear differences/)).toBeInTheDocument()
+    fireEvent.click(
+      within(screen.getByTestId('sidebar')).getByRole('button', { name: 'Settings' }),
+    )
+    const dialog = await screen.findByRole('dialog', { name: 'Settings' })
+    fireEvent.click(within(dialog).getByRole('tab', { name: 'AI' }))
+    fireEvent.click(await within(dialog).findByRole('button', { name: 'Off' }))
+    expect(await within(panel).findByText(/turned off in Settings/)).toBeInTheDocument()
+  })
+
   it('reloads an open comparison when the story gains a source', async () => {
     let calls = 0
     let grown = false
