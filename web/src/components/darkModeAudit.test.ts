@@ -45,7 +45,8 @@ function discoverProductionTsx(): string[] {
       if (entry.isDirectory()) return walk(full)
       if (!entry.isFile() || !entry.name.endsWith('.tsx')) return []
       if (entry.name.endsWith('.test.tsx')) return []
-      return [path.relative(srcRoot, full)]
+      // Windows separates folders with backslashes.
+      return [path.relative(srcRoot, full).replaceAll('\\', '/')]
     })
   return walk(srcRoot).sort()
 }

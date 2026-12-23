@@ -1,12 +1,15 @@
 package main
 
 import (
+	"errors"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -131,6 +134,10 @@ func TestMissingInput(t *testing.T) {
 func TestStaticSymlinkIsNotPublished(t *testing.T) {
 	root, out := fixture(t)
 	if err := os.Symlink(filepath.Join(root, ".env"), filepath.Join(root, "site/static/config")); err != nil {
+		const privilegeNotHeld = syscall.Errno(1314)
+		if runtime.GOOS == "windows" && errors.Is(err, privilegeNotHeld) {
+			t.Skip("creating symlinks needs Developer Mode or administrator rights on Windows")
+		}
 		t.Fatal(err)
 	}
 	if err := build(root, out); err == nil {
@@ -140,6 +147,9 @@ func TestStaticSymlinkIsNotPublished(t *testing.T) {
 
 func TestCustomOutput(t *testing.T) {
 	bin := filepath.Join(t.TempDir(), "edition-site")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	if output, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("building command: %s: %v", output, err)
 	}
