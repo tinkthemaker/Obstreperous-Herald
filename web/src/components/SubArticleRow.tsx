@@ -48,12 +48,14 @@ export function SubArticleRow({
   return (
     <li
       data-focus-key={`sub-${itemIndex}-${subIndex}`}
+      // Focusable from code, for readers sent here by the compare panel.
+      tabIndex={-1}
       data-read={display.is_read ? 'true' : undefined}
       aria-selected={focused}
       style={{ scrollMarginTop: 68 }}
       className={`${showDivider ? 'border-t border-border-subtle ' : ''}${
         onTimeline ? 'relative -ml-[2px] py-2 first:pt-1 last:pb-1 ' : ''
-      }min-w-0 break-words rounded-r-md border-l-2 transition-colors duration-150 ${
+      }min-w-0 break-words rounded-r-md outline-none border-l-2 transition-colors duration-150 ${
         focused
           ? 'border-l-cobalt bg-cobalt-soft/75'
           : 'border-l-transparent hover:bg-surface/80'

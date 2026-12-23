@@ -259,6 +259,25 @@ describe('apiClient', () => {
     expect((init?.body as FormData).get('file')).toBe(file)
   })
 
+  it('loads a comparison and tolerates null lists', async () => {
+    installFetch((url) => {
+      expect(url.pathname).toBe('/api/clusters/7/comparison')
+      return jsonResponse({
+        cluster_id: 7,
+        status: 'none',
+        groups: [{ article_id: 1, reprint_ids: null, text: 'full' }],
+      })
+    })
+    expect(await apiClient.getClusterComparison(7)).toEqual({
+      cluster_id: 7,
+      status: 'none',
+      independent_source_count: null,
+      groups: [
+        { article_id: 1, reprint_ids: [], link_post_ids: [], same_feed_ids: [], text: 'full' },
+      ],
+    })
+  })
+
   it('loads editions and previous coverage with refresh flags', async () => {
     const topicBrief = {
       id: 3,

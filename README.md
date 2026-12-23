@@ -208,6 +208,7 @@ The migrator preserves primary keys, rebuilds FTS and vector statistics, verifie
 | `s` | Save or unsave an article. Unsaving a manually captured page removes its local copy. |
 | `+` / `-` | Mark "More like this" or softly dim ("Less like this") |
 | `v` | Open original article in a new tab |
+| `c` | Compare how a story's sources cover it |
 | `r` | Toggle Ranked / Chronological order |
 | `Shift+A` | Mark all read in All Unread, a feed, or a topic |
 | `g h` / `g a` / `g s` | Jump to Front Page / All Unread / Saved |

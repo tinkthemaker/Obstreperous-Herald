@@ -30,13 +30,14 @@ func newEditionsCoverageTestApp(t *testing.T, d *db.DB, auth *api.AuthManager, a
 		t.Fatalf("create cookie jar: %v", err)
 	}
 	router := api.NewRouter(api.RouterDeps{
-		Auth:      auth,
-		Stream:    service.NewStreamService(d).WithEditions(editions),
-		Mutations: service.NewMutationService(d, nil),
-		Feeds:     service.NewFeedService(d, nil, nil, nil),
-		Topics:    service.NewTopicService(d, nil),
-		Editions:  editions,
-		Coverage:  coverage,
+		Auth:        auth,
+		Stream:      service.NewStreamService(d).WithEditions(editions),
+		Mutations:   service.NewMutationService(d, nil),
+		Feeds:       service.NewFeedService(d, nil, nil, nil),
+		Topics:      service.NewTopicService(d, nil),
+		Editions:    editions,
+		Coverage:    coverage,
+		Comparisons: service.NewComparisonService(d),
 		SPAFS: fstest.MapFS{
 			"index.html": &fstest.MapFile{Data: []byte(apiTestIndexHTML)},
 		},
@@ -201,9 +202,18 @@ func TestAPIEditionsAndPreviousCoverageRoutes(t *testing.T) {
 		t.Fatalf("refresh=true article previous coverage Cached = true, want a recompute: %+v", refreshedArticle)
 	}
 
+	resp = app.request(t, http.MethodGet, fmt.Sprintf("/api/clusters/%d/comparison", clusterID), "", nil)
+	requireNoStore(t, resp)
+	var comparison model.ClusterComparison
+	decodeAPIResponse(t, resp, http.StatusOK, &comparison)
+	if comparison.ClusterID != clusterID || comparison.Status != "none" || len(comparison.Groups) == 0 {
+		t.Errorf("comparison = %+v, want the cluster's ungrouped sources", comparison)
+	}
+
 	for _, path := range []string{
 		"/api/clusters/99999999/previous-coverage",
 		"/api/articles/99999999/previous-coverage",
+		"/api/clusters/99999999/comparison",
 	} {
 		resp = app.request(t, http.MethodGet, path, "", nil)
 		requireNoStore(t, resp)
@@ -228,6 +238,7 @@ func TestAPIEditionsAndPreviousCoverageRoutes(t *testing.T) {
 		{http.MethodPost, "/api/editions/refresh"},
 		{http.MethodGet, fmt.Sprintf("/api/clusters/%d/previous-coverage", clusterID)},
 		{http.MethodGet, fmt.Sprintf("/api/articles/%d/previous-coverage", articleID)},
+		{http.MethodGet, fmt.Sprintf("/api/clusters/%d/comparison", clusterID)},
 	}
 	for _, route := range protected {
 		resp := authApp.request(t, route.method, route.path, "", nil)

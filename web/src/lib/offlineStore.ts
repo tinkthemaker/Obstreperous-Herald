@@ -2,6 +2,7 @@ import type { StreamQuery } from '../api/client'
 import type {
   Article,
   AuthStatus,
+  ClusterComparison,
   Edition,
   PreviousCoverage,
   SidebarData,
@@ -92,6 +93,8 @@ export interface OfflineStore {
   loadLatestEdition(): Promise<Edition | null>
   savePreviousCoverage(key: string, coverage: PreviousCoverage): Promise<void>
   loadPreviousCoverage(key: string): Promise<PreviousCoverage | null>
+  saveComparison(comparison: ClusterComparison): Promise<void>
+  loadComparison(clusterId: number): Promise<ClusterComparison | null>
   applySyncSnapshot(snapshot: SyncSnapshot): Promise<SyncMeta>
   loadSyncMeta(): Promise<SyncMeta | null>
   loadCorpus(): Promise<LocalCorpus>
@@ -133,6 +136,7 @@ export const SYNC_SCHEMA_VERSION = 2
 const MAX_CACHED_ARTICLES = 600
 const MAX_CACHED_STREAMS = 24
 export const MAX_CACHED_PREVIOUS_COVERAGE = 50
+export const MAX_CACHED_COMPARISONS = 50
 
 interface CachedArticleRecord {
   id: number
@@ -149,6 +153,26 @@ interface CachedStreamRecord {
 interface CachedCoverageRecord {
   coverage: PreviousCoverage
   cachedAt: number
+}
+
+type CachedComparisons = Record<
+  string,
+  { comparison: ClusterComparison; cachedAt: number }
+>
+
+/** Adds a comparison and drops the ones viewed longest ago. */
+function withComparison(
+  entries: CachedComparisons,
+  comparison: ClusterComparison,
+): CachedComparisons {
+  const others = Object.entries(entries)
+    .filter(([key]) => key !== String(comparison.cluster_id))
+    .sort((a, b) => b[1].cachedAt - a[1].cachedAt)
+    .slice(0, MAX_CACHED_COMPARISONS - 1)
+  return {
+    ...Object.fromEntries(others),
+    [comparison.cluster_id]: { comparison, cachedAt: Date.now() },
+  }
 }
 
 function normalizeArticle(article: Article): Article {
@@ -245,6 +269,7 @@ export function createMemoryOfflineStore(): OfflineStore {
   const clusters = new Map<number, SyncCluster>()
   const articles = new Map<number, CachedArticleRecord>()
   const previousCoverage = new Map<string, CachedCoverageRecord>()
+  let comparisons: CachedComparisons = {}
   const outbox = new Map<string, OfflineMutation>()
 
   return {
@@ -327,6 +352,12 @@ export function createMemoryOfflineStore(): OfflineStore {
     },
     async loadPreviousCoverage(key) {
       return previousCoverage.get(key)?.coverage ?? null
+    },
+    async saveComparison(comparison) {
+      comparisons = withComparison(comparisons, comparison)
+    },
+    async loadComparison(clusterId) {
+      return comparisons[clusterId]?.comparison ?? null
     },
     async applySyncSnapshot(snapshot) {
       if (snapshot.sidebar) {
@@ -443,6 +474,7 @@ export function createMemoryOfflineStore(): OfflineStore {
       clusters.clear()
       articles.clear()
       previousCoverage.clear()
+      comparisons = {}
       outbox.clear()
     },
   }
@@ -473,6 +505,10 @@ function createNoopOfflineStore(): OfflineStore {
     },
     async savePreviousCoverage() {},
     async loadPreviousCoverage() {
+      return null
+    },
+    async saveComparison() {},
+    async loadComparison() {
       return null
     },
     async applySyncSnapshot(snapshot) {
@@ -775,6 +811,30 @@ export function createIndexedDBOfflineStore(
           tx.objectStore('meta').get('previous_coverage'),
         )) as { value?: Record<string, CachedCoverageRecord> } | undefined
         return row?.value?.[key]?.coverage ?? null
+      }, null)
+    },
+    saveComparison(comparison) {
+      return safe(async (db) => {
+        const tx = db.transaction('meta', 'readwrite')
+        const store = tx.objectStore('meta')
+        const row = (await requestPromise(store.get('comparisons'))) as
+          | { value?: CachedComparisons }
+          | undefined
+        store.put({
+          key: 'comparisons',
+          value: withComparison(row?.value ?? {}, comparison),
+          updatedAt: Date.now(),
+        })
+        await txDone(tx)
+      }, undefined)
+    },
+    loadComparison(clusterId) {
+      return safe(async (db) => {
+        const tx = db.transaction('meta', 'readonly')
+        const row = (await requestPromise(
+          tx.objectStore('meta').get('comparisons'),
+        )) as { value?: CachedComparisons } | undefined
+        return row?.value?.[clusterId]?.comparison ?? null
       }, null)
     },
     applySyncSnapshot(snapshot) {

@@ -33,6 +33,7 @@ type RouterDeps struct {
 	Topics               *service.TopicService
 	Editions             *service.EditionService
 	Coverage             *service.CoverageService
+	Comparisons          *service.ComparisonService
 	Prompts              *service.PromptService
 	Saved                *service.SavedService
 	Search               *service.SearchService
@@ -59,6 +60,7 @@ type handlers struct {
 	topics               *service.TopicService
 	editions             *service.EditionService
 	coverage             *service.CoverageService
+	comparisons          *service.ComparisonService
 	prompts              *service.PromptService
 	saved                *service.SavedService
 	searchService        *service.SearchService
@@ -91,6 +93,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 		topics:               deps.Topics,
 		editions:             deps.Editions,
 		coverage:             deps.Coverage,
+		comparisons:          deps.Comparisons,
 		prompts:              deps.Prompts,
 		saved:                deps.Saved,
 		searchService:        deps.Search,
@@ -146,6 +149,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 	mux.Handle("GET /api/editions/{id}", auth.RequireAuth(http.HandlerFunc(h.editionByID)))
 	mux.Handle("POST /api/editions/refresh", auth.RequireAuth(http.HandlerFunc(h.refreshEdition)))
 	mux.Handle("GET /api/clusters/{id}/previous-coverage", auth.RequireAuth(http.HandlerFunc(h.clusterPreviousCoverage)))
+	mux.Handle("GET /api/clusters/{id}/comparison", auth.RequireAuth(http.HandlerFunc(h.clusterComparison)))
 	mux.Handle("GET /api/articles/{id}/previous-coverage", auth.RequireAuth(http.HandlerFunc(h.articlePreviousCoverage)))
 	mux.Handle("GET /api/settings/prompts", auth.RequireAuth(http.HandlerFunc(h.listPrompts)))
 	mux.Handle("PUT /api/settings/prompts/{key}", auth.RequireAuth(http.HandlerFunc(h.updatePrompt)))

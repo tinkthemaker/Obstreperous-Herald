@@ -10,6 +10,7 @@ import type {
 } from '../api/types'
 import type { FocusTarget } from '../hooks/useKeyboardNav'
 import type { SwipeAction } from '../lib/uxSettings'
+import type { StoryCompare } from './ComparePanel'
 import { StoryCard } from './StoryCard'
 
 export interface SwipeRowHandlers {
@@ -44,6 +45,7 @@ export interface StreamListProps {
     id: number,
     refresh?: boolean,
   ) => void
+  compare?: StoryCompare
   loading?: boolean
   emptyMessage?: string
   swipe?: StreamSwipe | null
@@ -117,6 +119,7 @@ export function StreamList({
   loadingCoverageKeys,
   coverageErrorsByKey,
   onLoadPreviousCoverage,
+  compare,
   loading = false,
   emptyMessage,
   swipe,
@@ -196,6 +199,7 @@ export function StreamList({
             loadingCoverageKeys={loadingCoverageKeys}
             coverageErrorsByKey={coverageErrorsByKey}
             onLoadPreviousCoverage={onLoadPreviousCoverage}
+            compare={compare}
             swipeHandlers={swipe ? swipe.getRowHandlers(index) : undefined}
             swipeOffsetX={
               swipe && swipe.activeIndex === index ? swipe.offsetX : undefined

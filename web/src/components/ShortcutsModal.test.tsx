@@ -36,6 +36,7 @@ describe('ShortcutsModal', () => {
         '=',
         '-',
         'v',
+        'c',
         'r',
         'Shift+A',
         'g h',

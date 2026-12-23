@@ -274,6 +274,35 @@ type PreviousCoverage struct {
 	EmbeddedCoveragePct int                    `json:"embedded_coverage_pct"`
 }
 
+// Values of ClusterComparison.Status and ComparisonGroup.Text.
+const (
+	ComparisonStatusNone     = "none"
+	ComparisonStatusSameText = "same_text"
+	ComparisonTextFull       = "full"
+	ComparisonTextPartial    = "partial"
+)
+
+// ComparisonGroup is one independent source in a story, named by the article
+// that represents it, with the articles that repeat or point to it.
+type ComparisonGroup struct {
+	ArticleID   int64   `json:"article_id"`
+	ReprintIDs  []int64 `json:"reprint_ids"`
+	LinkPostIDs []int64 `json:"link_post_ids"`
+	SameFeedIDs []int64 `json:"same_feed_ids"`
+	// Text is "partial" when Edition only has a summary from every source
+	// that carries the article.
+	Text string `json:"text"`
+}
+
+// ClusterComparison describes how a story cluster's sources relate.
+// IndependentSourceCount is null while any source is still ungrouped.
+type ClusterComparison struct {
+	ClusterID              int64             `json:"cluster_id"`
+	Status                 string            `json:"status"`
+	IndependentSourceCount *int              `json:"independent_source_count"`
+	Groups                 []ComparisonGroup `json:"groups"`
+}
+
 // SearchQuery parameterizes a unified FTS, semantic, or hybrid search request.
 type SearchQuery struct {
 	Query   string `json:"query"`

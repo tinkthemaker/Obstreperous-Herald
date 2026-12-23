@@ -1006,6 +1006,155 @@ describe('App', () => {
     ).toBe(true)
   })
 
+  it('compares a focused story with c and opens a selected source', async () => {
+    let comparisonCalls = 0
+    await renderLoadedApp(
+      readerRoutes({
+        'GET /api/clusters/100/comparison': () => {
+          comparisonCalls += 1
+          return jsonResponse({
+            cluster_id: 100,
+            status: 'none',
+            independent_source_count: 2,
+            groups: [
+              { article_id: 2, text: 'full' },
+              { article_id: 3, text: 'partial' },
+            ],
+          })
+        },
+      }),
+    )
+
+    // A standalone article has nothing to compare.
+    fireEvent.keyDown(document, { key: 'c' })
+    expect(screen.queryByRole('region', { name: 'Compare coverage' })).toBeNull()
+
+    fireEvent.click(screen.getByText('Cluster Fixture Headline'))
+    await waitFor(() => expect(focusedKey()).toBe('item-1'))
+    // Fold the source list so selecting a source has to open it.
+    fireEvent.keyDown(document, { key: 'o' })
+    expect(document.querySelector('[data-focus-key="sub-1-1"]')).toBeNull()
+
+    fireEvent.keyDown(document, { key: 'c' })
+    const panel = screen.getByRole('region', { name: 'Compare coverage' })
+    await waitFor(() =>
+      expect(within(panel).getByRole('status')).toHaveTextContent(
+        'The Verge provided only a summary.',
+      ),
+    )
+    expect(comparisonCalls).toBe(1)
+
+    fireEvent.click(within(panel).getByRole('button', { name: /Member Beta Title/ }))
+    await waitFor(() => expect(focusedKey()).toBe('sub-1-1'))
+    const row = document.querySelector('[data-focus-key="sub-1-1"]') as HTMLElement
+    const rowButton = within(row).getAllByRole('button')[0]
+    await waitFor(() => expect(row).toHaveFocus())
+    expect(rowButton).toHaveAttribute('aria-expanded', 'true')
+
+    // Selecting it again keeps it open, and c works from the source too.
+    fireEvent.click(within(panel).getByRole('button', { name: /Member Beta Title/ }))
+    expect(rowButton).toHaveAttribute('aria-expanded', 'true')
+    // Enter from where focus landed collapses it.
+    fireEvent.keyDown(row, { key: 'Enter' })
+    expect(rowButton).toHaveAttribute('aria-expanded', 'false')
+    fireEvent.keyDown(document, { key: 'c' })
+    expect(screen.queryByRole('region', { name: 'Compare coverage' })).toBeNull()
+  })
+
+  it('reloads an open comparison when the story gains a source', async () => {
+    let calls = 0
+    let grown = false
+    await renderLoadedApp(
+      readerRoutes({
+        'GET /api/stream': () =>
+          jsonResponse({
+            ...streamPageFixture,
+            items: [
+              standaloneItem,
+              grown
+                ? {
+                    ...clusterItem,
+                    distinct_feed_count: 3,
+                    article_count: 3,
+                    articles: [memberAlpha, memberBeta, { ...memberBeta, id: 33, feed_id: 9 }],
+                  }
+                : clusterItem,
+            ],
+          }),
+        'GET /api/clusters/100/comparison': () => {
+          calls += 1
+          return jsonResponse({ cluster_id: 100, status: 'none', groups: [] })
+        },
+        'DELETE /api/feeds/1': () => {
+          grown = true
+          return jsonResponse({})
+        },
+      }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Compare' }))
+    const panel = screen.getByRole('region', { name: 'Compare coverage' })
+    await waitFor(() => expect(calls).toBe(1))
+    expect(within(panel).getAllByRole('listitem')).toHaveLength(2)
+
+    // Unsubscribing refreshes the stream in place, so the panel stays open.
+    fireEvent.click(
+      within(screen.getByTestId('sidebar')).getByRole('button', { name: 'Settings' }),
+    )
+    const dialog = await screen.findByRole('dialog', { name: 'Settings' })
+    fireEvent.click(within(dialog).getByRole('tab', { name: 'Feeds' }))
+    const feedRow = within(dialog).getByTestId('manage-feed-1')
+    fireEvent.click(within(feedRow).getByRole('button', { name: 'Unsubscribe Techmeme' }))
+    fireEvent.click(
+      within(feedRow).getByRole('button', { name: 'Confirm unsubscribe Techmeme' }),
+    )
+    await waitFor(() => expect(within(panel).getAllByRole('listitem')).toHaveLength(3))
+    await waitFor(() => expect(calls).toBe(2))
+  })
+
+  it('Enter on Compare leaves the source list alone', async () => {
+    await renderLoadedApp()
+    fireEvent.click(screen.getByText('Cluster Fixture Headline'))
+    await waitFor(() => expect(focusedKey()).toBe('item-1'))
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Compare' }), { key: 'Enter' })
+    expect(document.querySelector('[data-focus-key="sub-1-1"]')).not.toBeNull()
+  })
+
+  it('fills in a comparison opened offline once the connection is back', async () => {
+    let calls = 0
+    await renderLoadedApp(
+      readerRoutes({
+        'GET /api/clusters/100/comparison': () => {
+          calls += 1
+          return jsonResponse({
+            cluster_id: 100,
+            status: 'none',
+            groups: [
+              { article_id: 2, text: 'full' },
+              { article_id: 3, text: 'partial' },
+            ],
+          })
+        },
+      }),
+    )
+    const online = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false)
+    fireEvent(window, new Event('offline'))
+    fireEvent.click(screen.getByRole('button', { name: 'Compare' }))
+    const panel = screen.getByRole('region', { name: 'Compare coverage' })
+    await waitFor(() =>
+      expect(within(panel).getByRole('status')).toHaveTextContent("You're offline."),
+    )
+    expect(calls).toBe(0)
+
+    online.mockReturnValue(true)
+    fireEvent(window, new Event('online'))
+    await waitFor(() =>
+      expect(within(panel).getByRole('status')).toHaveTextContent(
+        'The Verge provided only a summary.',
+      ),
+    )
+    online.mockRestore()
+  })
+
   it('TestMMarksClusterReadAndUpdatesSidebar', async () => {
     const fetchMock = await renderLoadedApp()
 

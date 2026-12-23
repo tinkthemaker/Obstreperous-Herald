@@ -362,6 +362,7 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 		Topics:               topicService,
 		Editions:             editionService,
 		Coverage:             coverageService,
+		Comparisons:          service.NewComparisonService(d),
 		Prompts:              promptService,
 		Saved:                savedService,
 		Search:               searchService,

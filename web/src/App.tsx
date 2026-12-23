@@ -38,6 +38,7 @@ import {
   type SwipeAction,
   type UxSettings,
 } from './lib/uxSettings'
+import { canCompare } from './lib/comparison'
 import { useThemeSync } from './lib/theme'
 import { safeExternalUrl } from './lib/url'
 import { useReaderStore } from './state/readerStore'
@@ -331,6 +332,9 @@ function Reader({
   const [expandedClusters, setExpandedClusters] = useState<ReadonlySet<number>>(
     new Set<number>(),
   )
+  const [openComparisons, setOpenComparisons] = useState<ReadonlySet<number>>(
+    new Set<number>(),
+  )
   const [manuallyUnreadKeys, setManuallyUnreadKeys] = useState<ReadonlySet<string>>(
     new Set<string>(),
   )
@@ -445,6 +449,7 @@ function Reader({
     setOpenArticles(new Set())
     setFoldedClusters(new Set())
     setExpandedClusters(new Set())
+    setOpenComparisons(new Set())
     setPeekUnfolded(new Set())
     setManuallyUnreadKeys(new Set())
   }, [scope, scopeId, sort, filter, query])
@@ -626,6 +631,61 @@ function Reader({
       ? setExpandedClusters
       : setFoldedClusters
     updateClusters((current) => toggleInSet(current, clusterId))
+  }
+
+  function toggleComparison(clusterId: number): void {
+    setOpenComparisons((current) => toggleInSet(current, clusterId))
+  }
+
+  const { isOffline, loadComparison } = store
+  const comparedRef = useRef(new Map<number, string>())
+  // Loads a comparison when its panel opens, and again when the story's
+  // sources change or the connection comes back while it is open.
+  useEffect(() => {
+    const compared = new Map<number, string>()
+    for (const item of items) {
+      if (!openComparisons.has(item.id) || !canCompare(item)) continue
+      const sources = item.articles.map(
+        (article) => `${article.id}/${article.source_group_id ?? ''}`,
+      )
+      const state = `${isOffline}:${sources.join()}`
+      compared.set(item.id, state)
+      if (comparedRef.current.get(item.id) !== state) void loadComparison(item.id)
+    }
+    comparedRef.current = compared
+  }, [items, openComparisons, isOffline, loadComparison])
+
+  function toggleCompareFocused(): void {
+    const item = items[focus.itemIndex]
+    if (!item || !canCompare(item)) return
+    if (item.is_dimmed && !peekUnfolded.has(item.id)) {
+      peekItem(item.id)
+      if (openComparisons.has(item.id)) return
+    }
+    toggleComparison(item.id)
+  }
+
+  /** Opens an article in its story's source list and moves focus to it. */
+  function showSourceArticle(itemIndex: number, articleId: number): void {
+    const item = items[itemIndex]
+    const subIndex =
+      item?.articles.findIndex((article) => article.id === articleId) ?? -1
+    if (!item || subIndex < 0) return
+    if (defaultSourcesCollapsed) {
+      setExpandedClusters((current) => addToSet(current, item.id))
+    } else {
+      setFoldedClusters((current) => removeFromSet(current, item.id))
+    }
+    openSubArticle(articleId)
+    const target: FocusTarget = { itemIndex, subIndex }
+    setFocus(target)
+    window.setTimeout(() => {
+      revealFocus(target)
+      document
+        // The row, not its button: Enter on the button would toggle it twice.
+        .querySelector<HTMLElement>(`[data-focus-key="${focusKey(target)}"]`)
+        ?.focus({ preventScroll: true })
+    }, 0)
   }
 
   function peekItem(itemId: number): void {
@@ -999,6 +1059,7 @@ function Reader({
     onToggleInto: () => toggleFeedbackFocused(1),
     onToggleNotInto: () => toggleFeedbackFocused(-1),
     onOpenOriginal: openOriginalFocused,
+    onToggleCompare: toggleCompareFocused,
     onToggleSort: store.toggleSort,
     onMarkAllRead: markWholeStreamRead,
     onJumpAllUnread: () => store.selectScope('all'),
@@ -1877,6 +1938,16 @@ function Reader({
                 previousCoverageByKey={store.previousCoverageByKey}
                 loadingCoverageKeys={store.loadingCoverageKeys}
                 coverageErrorsByKey={store.coverageErrorsByKey}
+                compare={{
+                  openIds: openComparisons,
+                  byId: store.comparisonsById,
+                  loadingIds: store.loadingComparisonIds,
+                  errorsById: store.comparisonErrorsById,
+                  offline: store.isOffline,
+                  onToggle: toggleComparison,
+                  onRetry: (clusterId) => void store.loadComparison(clusterId),
+                  onShowSource: showSourceArticle,
+                }}
                 onSelect={setFocus}
                 onToggleSubArticles={toggleClusterSources}
                 onToggleSubArticle={toggleSubArticle}

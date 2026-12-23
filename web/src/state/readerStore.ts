@@ -33,6 +33,7 @@ import {
 } from './helpers'
 import type { ReaderStore, ReaderToast, StoreSnapshot } from './types'
 import { useAuthActions } from './useAuthActions'
+import { useComparisons } from './useComparisons'
 import { useEditionActions } from './useEditionActions'
 import { useMarkAllReadActions } from './useMarkAllReadActions'
 import { useMutationActions } from './useMutationActions'
@@ -319,10 +320,14 @@ export function useReaderStore(
     setEdition,
   } = editionActions
 
+  const { resetComparisons, ...comparisons } = useComparisons(offlineStore)
+
   const clearLocalSession = useCallback(async () => {
     sessionGenRef.current += 1
     refreshGenRef.current += 1
     prevPendingRef.current = 0
+    // Before the wipe, so a late reply cannot be saved again after it.
+    resetComparisons()
     try {
       await syncClient.clearLocalData()
     } catch {
@@ -336,7 +341,7 @@ export function useReaderStore(
       setSidebar(null)
       resetEditionState()
     }
-  }, [resetEditionState, syncClient])
+  }, [resetComparisons, resetEditionState, syncClient])
 
   const authActions = useAuthActions({
     setAuth,
@@ -800,6 +805,7 @@ export function useReaderStore(
     loadingCoverageKeys: editionActions.loadingCoverageKeys,
     coverageErrorsByKey: editionActions.coverageErrorsByKey,
     loadPreviousCoverage: editionActions.loadPreviousCoverage,
+    ...comparisons,
     loadStoryVoices: editionActions.loadStoryVoices,
     muteSocialAccount: editionActions.muteSocialAccount,
     unmuteSocialAccount: editionActions.unmuteSocialAccount,

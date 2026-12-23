@@ -4,6 +4,7 @@ import type {
   AuthStatus,
   BulkReadResult,
   Category,
+  ClusterComparison,
   ConnectBlueskyInput,
   ConnectFeedbackInput,
   ConnectJSONFeedInput,
@@ -377,6 +378,20 @@ export const apiClient = {
         `/api/clusters/${id}/previous-coverage${refresh ? '?refresh=1' : ''}`,
       ),
     )
+  },
+
+  async getClusterComparison(id: number): Promise<ClusterComparison> {
+    const comparison = await request<ClusterComparison>(`/api/clusters/${id}/comparison`)
+    return {
+      ...comparison,
+      independent_source_count: comparison.independent_source_count ?? null,
+      groups: arrayOrEmpty(comparison.groups).map((group) => ({
+        ...group,
+        reprint_ids: arrayOrEmpty(group.reprint_ids),
+        link_post_ids: arrayOrEmpty(group.link_post_ids),
+        same_feed_ids: arrayOrEmpty(group.same_feed_ids),
+      })),
+    }
   },
 
   async getArticlePreviousCoverage(

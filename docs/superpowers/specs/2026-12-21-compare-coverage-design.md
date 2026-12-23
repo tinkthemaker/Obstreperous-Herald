@@ -1,7 +1,7 @@
 # Design Spec: Compare Coverage and Independent Source Counts
 
 **Date:** 2026-12-21
-**Status:** Revision 3. Phase 1 (independent source counts) is built. The compare panel is not.
+**Status:** Revision 4. Phases 1 (independent source counts) and 2 (compare panel with headlines) are built. The AI comparison is not.
 **Scope:** Two additions to story clusters: a count of how many sources did their own reporting, and an on-demand panel that compares what those sources say.
 
 ### Changes in revision 2
@@ -24,6 +24,19 @@ Made while building phase 1:
 - **Link posts count only the post's words (section 3.1):** the extracted text of a short post comes from the page it links to.
 - **Clearing and sweeping (section 3.5):** a periodic sweep replaces the one-time backfill, so it also covers edited feed text and earlier failures.
 - **Migrations:** `011_source_groups.sql` holds only the phase 1 columns. The comparison table gets its own migration in phase 3.
+
+### Changes in revision 4
+
+Made while building phase 2:
+
+- **Headlines come from the story itself (section 4.1):** the panel builds them from data the reader already has, so they appear at once and offline. The `GET` response adds only which text was partial, and the grouping for stories cached without one.
+- **Order (section 4.1):** earliest report first.
+- **Several articles from one feed (section 4.7):** `same_feed_ids` lists them, because they are neither copies nor link posts.
+- **One group that is not all copies (section 4.1):** when link posts or further articles from the same feed are included, the panel says every other source repeats or links to one report, not that all carry the same text.
+- **Partial text (section 4.3):** a group is partial when no article in it other than a link post has enough feed text to read on its own or its own page's text. For a post with links, Edition fetches the page it links to, so that text does not count. Known limit: Edition does not record which page the text came from, so a feed post with links that was saved by URL is still called a summary after its own page has been fetched.
+- **Social feeds (section 4.7):** unrelated links from one social feed are listed together, because they count as one source.
+- **Action row (section 6):** labels follow the card's width instead of the window's, because the row already overflowed at 768px with the sidebar open.
+- **Response fields (section 4.7):** `GET` returns only what phase 2 can fill in. Phase 3 adds the fields that describe a stored comparison.
 
 ## 1. Intent
 
@@ -297,7 +310,7 @@ The decider is the small yes/no model Edition already calls for topic and story 
   "ai_available": true,
   "independent_source_count": 4,
   "compared_source_count": 4,
-  "groups": [{ "article_id": 1, "reprint_ids": [5, 9], "link_post_ids": [12], "text": "full | partial" }],
+  "groups": [{ "article_id": 1, "reprint_ids": [5, 9], "link_post_ids": [12], "same_feed_ids": [], "text": "full | partial" }],
   "comparison": null,
   "shortened": false,
   "single_source_checked": true,
@@ -306,6 +319,8 @@ The decider is the small yes/no model Edition already calls for topic and story 
 }
 ```
 
+- Phase 2 returns `cluster_id`, `status` (`none` or `same_text`), `independent_source_count`, and `groups`. Phase 3 adds the rest.
+- `independent_source_count` is null while any source in the story is waiting to be grouped.
 - Both routes require authentication and send `Cache-Control: no-store`.
 - `POST` returns 503 when AI is not configured and 404 for an unknown cluster.
 - Two simultaneous requests for one cluster share one generation.
@@ -358,7 +373,7 @@ Each phase is useful on its own and ships as a separate PR.
 | Phase | Contents | Depends on |
 |---|---|---|
 | 1 (built) | Source groups, count, labels, sync fields, sweep, near-miss logging, and the report command | Nothing |
-| 2 | Compare panel with headlines and reprints, `GET` route, and offline support | Phase 1 |
+| 2 (built) | Compare panel with headlines and reprints, `GET` route, and offline support | Phase 1 |
 | 3 | AI comparison, output checks, cost and context handling, settings, `POST` route, prompt setting, and CLI command | Phase 2 |
 | 4 | Ranking uses the independent count | Phase 1 and a passed accuracy check |
 
