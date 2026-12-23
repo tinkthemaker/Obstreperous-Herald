@@ -150,10 +150,47 @@ export function sourceName(article: Article): string {
 }
 
 /**
- * Says what the grouping is based on. Edition cannot know what a source left
- * out, so this only ever describes the text Edition has.
+ * Says what the grouping and any comparison are based on. Edition cannot know
+ * what a source left out, so this only ever describes the text Edition has.
  */
-export function textBasisNote(groups: HeadlineGroup[]): string {
+export function textBasisNote(
+  groups: HeadlineGroup[],
+  comparison: ClusterComparison | null = null,
+): string {
+  return [sourceTextNote(groups), ...comparedTextNotes(groups, comparison)].join(' ')
+}
+
+/** Says how much of the available text a comparison used. */
+function comparedTextNotes(
+  groups: HeadlineGroup[],
+  comparison: ClusterComparison | null,
+): string[] {
+  const result = comparison?.comparison
+  if (!comparison || !result) return []
+  const notes: string[] = []
+  const compared = comparison.compared_source_count ?? 0
+  if (comparison.status === 'ready' && compared < groups.length) {
+    notes.push(`Compared the ${compared} sources with the most text, of ${groups.length}.`)
+  }
+  const cut = result.sources.filter((source) => source.truncated)
+  if (cut.length > 0 && cut.length === result.sources.length) {
+    notes.push('Only the first part of each source was compared.')
+  } else if (cut.length > 0) {
+    const names = new Map(
+      groups
+        .flatMap((group) => [group.article, ...group.sameText, ...group.sameFeed])
+        .map((article) => [article.id, sourceName(article)]),
+    )
+    const known = [...new Set(cut.flatMap((source) => names.get(source.article_id) ?? []))]
+    if (known.length > 0) {
+      notes.push(`Only the first part of ${NAMES.format(known)} was compared.`)
+    }
+  }
+  if (comparison.shortened) notes.push('Compared shortened text.')
+  return notes
+}
+
+function sourceTextNote(groups: HeadlineGroup[]): string {
   const names = [
     ...new Set(groups.filter((group) => group.partial).map((group) => sourceName(group.article))),
   ]

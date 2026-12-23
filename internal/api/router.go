@@ -35,6 +35,7 @@ type RouterDeps struct {
 	Coverage             *service.CoverageService
 	Comparisons          *service.ComparisonService
 	Prompts              *service.PromptService
+	AISettings           *service.AISettingsService
 	Saved                *service.SavedService
 	Search               *service.SearchService
 	Tokens               *service.TokenService
@@ -62,6 +63,7 @@ type handlers struct {
 	coverage             *service.CoverageService
 	comparisons          *service.ComparisonService
 	prompts              *service.PromptService
+	aiSettings           *service.AISettingsService
 	saved                *service.SavedService
 	searchService        *service.SearchService
 	tokens               *service.TokenService
@@ -95,6 +97,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 		coverage:             deps.Coverage,
 		comparisons:          deps.Comparisons,
 		prompts:              deps.Prompts,
+		aiSettings:           deps.AISettings,
 		saved:                deps.Saved,
 		searchService:        deps.Search,
 		tokens:               deps.Tokens,
@@ -150,7 +153,10 @@ func NewRouter(deps RouterDeps) http.Handler {
 	mux.Handle("POST /api/editions/refresh", auth.RequireAuth(http.HandlerFunc(h.refreshEdition)))
 	mux.Handle("GET /api/clusters/{id}/previous-coverage", auth.RequireAuth(http.HandlerFunc(h.clusterPreviousCoverage)))
 	mux.Handle("GET /api/clusters/{id}/comparison", auth.RequireAuth(http.HandlerFunc(h.clusterComparison)))
+	mux.Handle("POST /api/clusters/{id}/comparison", auth.RequireAuth(http.HandlerFunc(h.generateClusterComparison)))
 	mux.Handle("GET /api/articles/{id}/previous-coverage", auth.RequireAuth(http.HandlerFunc(h.articlePreviousCoverage)))
+	mux.Handle("GET /api/settings/ai", auth.RequireAuth(http.HandlerFunc(h.getAISettings)))
+	mux.Handle("PUT /api/settings/ai", auth.RequireAuth(http.HandlerFunc(h.updateAISettings)))
 	mux.Handle("GET /api/settings/prompts", auth.RequireAuth(http.HandlerFunc(h.listPrompts)))
 	mux.Handle("PUT /api/settings/prompts/{key}", auth.RequireAuth(http.HandlerFunc(h.updatePrompt)))
 	mux.Handle("DELETE /api/settings/prompts/{key}", auth.RequireAuth(http.HandlerFunc(h.resetPrompt)))

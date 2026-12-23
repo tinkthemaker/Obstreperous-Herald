@@ -1,8 +1,12 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
+
+	"github.com/obra/edition/internal/service"
 )
 
 // clusterPreviousCoverage returns earlier coverage for a story cluster.
@@ -61,6 +65,38 @@ func (h *handlers) clusterComparison(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	WriteJSON(w, http.StatusOK, comparison)
+}
+
+// generateClusterComparison compares a story cluster's sources with the AI
+// models and returns the stored result.
+func (h *handlers) generateClusterComparison(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if h.comparisons == nil {
+		WriteError(w, http.StatusNotImplemented, "comparison unavailable")
+		return
+	}
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	comparison, err := h.comparisons.GenerateClusterComparison(r.Context(), id)
+	switch {
+	case err == nil:
+		WriteJSON(w, http.StatusOK, comparison)
+	case r.Context().Err() != nil:
+		// The reader left. The comparison carries on and is stored.
+	case errors.Is(err, service.ErrUnavailable):
+		WriteError(w, http.StatusServiceUnavailable, "AI is not set up on this server.")
+	case errors.Is(err, service.ErrComparisonContext):
+		WriteError(w, http.StatusUnprocessableEntity,
+			"This model's context window is too small to compare these sources. Lower the comparison text limit in Settings.")
+	case errors.Is(err, context.DeadlineExceeded):
+		WriteError(w, http.StatusGatewayTimeout, "The comparison took too long and was stopped. Try again later.")
+	case errors.Is(err, service.ErrComparisonFailed):
+		WriteError(w, http.StatusBadGateway, "The AI provider did not return a usable comparison. Try again later.")
+	default:
+		writeServiceError(w, err)
+	}
 }
 
 // coverageRefresh reads the interactive cache-bypass flag.

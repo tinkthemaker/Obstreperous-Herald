@@ -486,7 +486,7 @@ describe('SettingsModal', () => {
     expect(screen.getByRole('tabpanel')).toHaveAccessibleName('Prompts')
     expect(
       screen.getByText(
-        'Changes apply to the next generated story overview, Front Page edition, or topic refresh. Existing summaries keep their current text until regenerated.',
+        'Changes apply to the next generated story overview, Front Page edition, topic refresh, or comparison. Existing summaries keep their current text until regenerated.',
       ),
     ).toBeInTheDocument()
     expect(screen.getByText(clusterPrompt.description)).toBeInTheDocument()
@@ -1403,6 +1403,20 @@ async function openAccountTab(user: ReturnType<typeof userEvent.setup>) {
   await user.click(screen.getByRole('tab', { name: 'Account' }))
   return screen.findByText('MacBook Pro')
 }
+
+describe('SettingsModal AI tab', () => {
+  it('appears after Prompts and loads when opened', async () => {
+    const user = userEvent.setup()
+    const onLoadAISettings = vi
+      .fn()
+      .mockResolvedValue({ check_single_source: true, comparison_text_limit: 32000 })
+    renderPromptModal({ onLoadAISettings, onSaveAISettings: vi.fn(), releaseNotes: [] })
+    expect(screen.getAllByRole('tab').map((tab) => tab.textContent)).toEqual(['Reading', 'Prompts', 'AI'])
+    expect(onLoadAISettings).not.toHaveBeenCalled()
+    await user.click(screen.getByRole('tab', { name: 'AI' }))
+    expect(await screen.findByRole('group', { name: 'Comparison text limit' })).toBeInTheDocument()
+  })
+})
 
 describe('SettingsModal Account tab', () => {
   beforeEach(() => {

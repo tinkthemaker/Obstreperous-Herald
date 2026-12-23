@@ -1946,6 +1946,9 @@ function Reader({
                   offline: store.isOffline,
                   onToggle: toggleComparison,
                   onRetry: (clusterId) => void store.loadComparison(clusterId),
+                  generatingIds: store.generatingComparisonIds,
+                  generateErrorsById: store.generateErrorsById,
+                  onGenerate: (clusterId) => void store.generateComparison(clusterId),
                   onShowSource: showSourceArticle,
                 }}
                 onSelect={setFocus}
@@ -2157,6 +2160,8 @@ function Reader({
               onLoadPrompts={apiClient.getPrompts}
               onSavePrompt={apiClient.updatePrompt}
               onResetPrompt={apiClient.resetPrompt}
+              onLoadAISettings={apiClient.getAISettings}
+              onSaveAISettings={apiClient.updateAISettings}
               onLoadTokens={() => apiClient.listTokens()}
               onCreateToken={(name) => apiClient.createToken(name)}
               onDeleteToken={(id) => apiClient.deleteToken(id)}

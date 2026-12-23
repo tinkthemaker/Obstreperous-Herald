@@ -265,6 +265,8 @@ func runCommand(ctx context.Context, args []string, env Env) (globalFlags, int, 
 		err = runner.runFeedback(combined)
 	case "coverage":
 		err = runner.runCoverage(subName, combined)
+	case "compare":
+		err = runner.runCompare(combined)
 	case "feeds":
 		err = runner.runFeeds(subName, combined)
 	case "topics":

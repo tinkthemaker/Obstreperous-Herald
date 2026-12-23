@@ -5,6 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
 
 	"github.com/obra/edition/internal/clustering"
 	"github.com/obra/edition/internal/db"
@@ -12,28 +16,72 @@ import (
 	"github.com/obra/edition/internal/model"
 )
 
-// ComparisonService describes how a story's sources relate to each other. It
-// has no AI client, so opening a comparison can never cost anything.
-type ComparisonService struct {
-	db *db.DB
+// sourceRegrouper groups a story's sources that are not grouped yet.
+type sourceRegrouper interface {
+	RecomputeCluster(ctx context.Context, clusterID int64) error
 }
 
-// NewComparisonService returns a ComparisonService backed by d.
+// ComparisonService describes how a story's sources relate to each other and
+// compares their facts. Only GenerateClusterComparison calls an AI model, so
+// opening a comparison can never cost anything.
+type ComparisonService struct {
+	db      *db.DB
+	ai      ComparisonAI
+	grouper sourceRegrouper
+
+	mu   sync.Mutex
+	runs map[int64]*comparisonRun
+}
+
+// NewComparisonService returns a ComparisonService backed by d. It cannot
+// generate comparisons until WithAI gives it a model.
 func NewComparisonService(d *db.DB) *ComparisonService {
-	return &ComparisonService{db: d}
+	return &ComparisonService{db: d, runs: make(map[int64]*comparisonRun)}
+}
+
+// WithAI lets the service generate comparisons.
+func (s *ComparisonService) WithAI(ai ComparisonAI) *ComparisonService {
+	s.ai = ai
+	return s
+}
+
+// WithSourceGroups lets the service group sources before comparing them.
+func (s *ComparisonService) WithSourceGroups(grouper sourceRegrouper) *ComparisonService {
+	s.grouper = grouper
+	return s
 }
 
 type comparisonMember struct {
-	articleID int64
-	feedID    int64
-	groupID   *int64
-	reason    string
-	fullText  bool
+	articleID   int64
+	feedID      int64
+	feedTitle   string
+	groupID     *int64
+	reason      string
+	title       string
+	publishedAt time.Time
+	// text is the longest text known to be the article's own.
+	text     string
+	fullText bool
 }
 
-// GetClusterComparison returns a cluster's source groups, earliest first, and
-// whether Edition holds each group's full text.
+// GetClusterComparison returns a cluster's source groups, earliest first,
+// whether Edition holds each group's full text, and the stored AI comparison.
 func (s *ComparisonService) GetClusterComparison(ctx context.Context, clusterID int64) (*model.ClusterComparison, error) {
+	comparison, members, err := s.sources(ctx, clusterID)
+	if err != nil {
+		return nil, err
+	}
+	comparison.AIAvailable = s.ai.LLM != nil
+	if len(comparison.Groups) >= 2 {
+		if err := s.attachStored(ctx, comparison, members); err != nil {
+			return nil, err
+		}
+	}
+	return comparison, nil
+}
+
+// sources builds a comparison from a cluster's current articles alone.
+func (s *ComparisonService) sources(ctx context.Context, clusterID int64) (*model.ClusterComparison, []comparisonMember, error) {
 	comparison := &model.ClusterComparison{
 		ClusterID: clusterID,
 		Status:    model.ComparisonStatusNone,
@@ -42,15 +90,15 @@ func (s *ComparisonService) GetClusterComparison(ctx context.Context, clusterID 
 	err := s.db.QueryRow(ctx, `SELECT independent_source_count FROM story_clusters WHERE id = ?`,
 		clusterID).Scan(&comparison.IndependentSourceCount)
 	if errors.Is(err, db.ErrNoRows) {
-		return nil, ErrNotFound
+		return nil, nil, ErrNotFound
 	}
 	if err != nil {
-		return nil, fmt.Errorf("load cluster %d for comparison: %w", clusterID, err)
+		return nil, nil, fmt.Errorf("load cluster %d for comparison: %w", clusterID, err)
 	}
 
 	members, err := s.comparisonMembers(ctx, clusterID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	present := make(map[int64]bool, len(members))
 	for _, member := range members {
@@ -111,7 +159,7 @@ func (s *ComparisonService) GetClusterComparison(ctx context.Context, clusterID 
 	} else if len(members) > 1 && len(comparison.Groups) == 1 {
 		comparison.Status = model.ComparisonStatusSameText
 	}
-	return comparison, nil
+	return comparison, members, nil
 }
 
 // mergeSharedFeedGroups joins groups whose articles all come from the same
@@ -153,11 +201,12 @@ func mergeSharedFeedGroups(groups []model.ComparisonGroup, members []comparisonM
 // hold their own text.
 func (s *ComparisonService) comparisonMembers(ctx context.Context, clusterID int64) ([]comparisonMember, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT a.id, a.feed_id, sca.source_group_id, COALESCE(sca.source_group_reason, ''),
-			trim(COALESCE(a.extracted_text, '')) != '' AND (
-				NOT EXISTS (SELECT 1 FROM json_each(a.linked_urls) WHERE value != '')
-				OR f.kind = 'manual'
-			),
+		SELECT a.id, a.feed_id, `+feedTitleColumn+`,
+			sca.source_group_id, COALESCE(sca.source_group_reason, ''),
+			a.title, a.published_at,
+			CASE WHEN f.kind = 'manual'
+				OR NOT EXISTS (SELECT 1 FROM json_each(a.linked_urls) WHERE value != '')
+			THEN COALESCE(a.extracted_text, '') ELSE '' END,
 			COALESCE(a.content_text, '')
 		FROM story_cluster_articles sca
 		JOIN articles a ON a.id = sca.article_id
@@ -171,12 +220,17 @@ func (s *ComparisonService) comparisonMembers(ctx context.Context, clusterID int
 	var members []comparisonMember
 	for rows.Next() {
 		var member comparisonMember
-		var feedText string
-		if err := rows.Scan(&member.articleID, &member.feedID, &member.groupID, &member.reason,
-			&member.fullText, &feedText); err != nil {
+		var pageText, feedText string
+		if err := rows.Scan(&member.articleID, &member.feedID, &member.feedTitle, &member.groupID,
+			&member.reason, &member.title, db.ScanTime(&member.publishedAt), &pageText, &feedText); err != nil {
 			return nil, fmt.Errorf("scan comparison source of cluster %d: %w", clusterID, err)
 		}
-		member.fullText = member.fullText || !feeds.ShouldHydrateText(feedText)
+		pageText, feedText = strings.TrimSpace(pageText), strings.TrimSpace(feedText)
+		member.fullText = pageText != "" || !feeds.ShouldHydrateText(feedText)
+		member.text = feedText
+		if utf8.RuneCountInString(pageText) > utf8.RuneCountInString(feedText) {
+			member.text = pageText
+		}
 		members = append(members, member)
 	}
 	if err := rows.Err(); err != nil {

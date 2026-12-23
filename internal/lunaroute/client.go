@@ -199,8 +199,37 @@ func (c *Client) apiError(url string, status int, body []byte) error {
 	case status == http.StatusPaymentRequired:
 		return c.errorf("POST %s: HTTP %d: plan or payment required: %s", url, status, errorBodySnippet(body))
 	default:
-		return c.errorf("POST %s: HTTP %d: %s", url, status, errorBodySnippet(body))
+		err := c.errorf("POST %s: HTTP %d: %s", url, status, errorBodySnippet(body))
+		if status == http.StatusRequestEntityTooLarge ||
+			status != http.StatusTooManyRequests && saysInputTooLong(string(body)) {
+			return &inputTooLongError{err: err}
+		}
+		return err
 	}
+}
+
+// inputTooLongError marks a provider error as model.ErrInputTooLong without
+// changing its text.
+type inputTooLongError struct{ err error }
+
+func (e *inputTooLongError) Error() string   { return e.err.Error() }
+func (e *inputTooLongError) Unwrap() []error { return []error{e.err, model.ErrInputTooLong} }
+
+// saysInputTooLong reports whether a provider's error text means the input
+// does not fit the model. Every provider words this its own way.
+func saysInputTooLong(text string) bool {
+	text = strings.ToLower(text)
+	for _, phrase := range []string{
+		"input_too_long", "max_input_tokens",
+		"context length", "context_length", "maximum context",
+		"context size", "context_size", "context window",
+		"prompt is too long",
+	} {
+		if strings.Contains(text, phrase) {
+			return true
+		}
+	}
+	return false
 }
 
 // isQuotaExhausted reports a 429 that will not clear within a retry window,

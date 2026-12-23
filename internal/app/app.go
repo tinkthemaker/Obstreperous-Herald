@@ -254,6 +254,12 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 	editionService := service.NewEditionService(d, queue, aiReady)
 	coverageService := service.NewCoverageService(d, coverageEmbedder, coverageDecider,
 		cfg.EmbedModel, cfg.DeciderModel)
+	comparisonService := service.NewComparisonService(d).WithSourceGroups(clusterer.SourceGroups())
+	if aiReady {
+		comparisonService = comparisonService.WithAI(service.ComparisonAI{
+			LLM: llm, LLMModel: cfg.LLMModel, Decider: decider, DeciderModel: cfg.DeciderModel,
+		})
+	}
 	bskyOpts := o.blueskyOpts
 	if bskyOpts.HTTPClient == nil {
 		if o.httpClient != nil {
@@ -362,8 +368,9 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 		Topics:               topicService,
 		Editions:             editionService,
 		Coverage:             coverageService,
-		Comparisons:          service.NewComparisonService(d),
+		Comparisons:          comparisonService,
 		Prompts:              promptService,
+		AISettings:           service.NewAISettingsService(d),
 		Saved:                savedService,
 		Search:               searchService,
 		Tokens:               tokenService,

@@ -463,3 +463,32 @@ func (r *commandRunner) runCoverage(sub string, flags *parsedFlags) error {
 	}
 	return r.emit(raw, true)
 }
+
+// compareTimeout outlasts the server's 3-minute limit for one comparison.
+const compareTimeout = "200s"
+
+func (r *commandRunner) runCompare(flags *parsedFlags) error {
+	id, err := positionalID(flags, 0, "cluster id")
+	if err != nil {
+		return err
+	}
+	if err := requireNoExtraPositionals(flags, 1); err != nil {
+		return err
+	}
+	method := http.MethodGet
+	if flags.bools["generate"] {
+		method = http.MethodPost
+		if strings.TrimSpace(r.globals.Timeout) == "" {
+			r.globals.Timeout = compareTimeout
+		}
+	}
+	client, err := r.client()
+	if err != nil {
+		return err
+	}
+	raw, err := client.do(r.ctx, method, "/api/clusters/"+strconv.FormatInt(id, 10)+"/comparison", nil, nil, "")
+	if err != nil {
+		return err
+	}
+	return r.emit(raw, true)
+}

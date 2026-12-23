@@ -1,4 +1,5 @@
 import type {
+  AISettings,
   APIToken,
   Article,
   AuthStatus,
@@ -102,6 +103,19 @@ function normalizeStoryVoices(voices: StoryVoicesSummary): StoryVoicesSummary {
       voice.reposted_by !== undefined ? { ...voice, reposted_by: arrayOrEmpty(voice.reposted_by) } : voice,
     ),
     also_voices: arrayOrEmpty(voices.also_voices),
+  }
+}
+
+function normalizeComparison(comparison: ClusterComparison): ClusterComparison {
+  return {
+    ...comparison,
+    independent_source_count: comparison.independent_source_count ?? null,
+    groups: arrayOrEmpty(comparison.groups).map((group) => ({
+      ...group,
+      reprint_ids: arrayOrEmpty(group.reprint_ids),
+      link_post_ids: arrayOrEmpty(group.link_post_ids),
+      same_feed_ids: arrayOrEmpty(group.same_feed_ids),
+    })),
   }
 }
 
@@ -381,17 +395,16 @@ export const apiClient = {
   },
 
   async getClusterComparison(id: number): Promise<ClusterComparison> {
-    const comparison = await request<ClusterComparison>(`/api/clusters/${id}/comparison`)
-    return {
-      ...comparison,
-      independent_source_count: comparison.independent_source_count ?? null,
-      groups: arrayOrEmpty(comparison.groups).map((group) => ({
-        ...group,
-        reprint_ids: arrayOrEmpty(group.reprint_ids),
-        link_post_ids: arrayOrEmpty(group.link_post_ids),
-        same_feed_ids: arrayOrEmpty(group.same_feed_ids),
-      })),
-    }
+    return normalizeComparison(
+      await request<ClusterComparison>(`/api/clusters/${id}/comparison`),
+    )
+  },
+
+  /** Asks the AI models for a new comparison, which can take minutes. */
+  async generateClusterComparison(id: number): Promise<ClusterComparison> {
+    return normalizeComparison(
+      await request<ClusterComparison>(`/api/clusters/${id}/comparison`, { method: 'POST' }),
+    )
   },
 
   async getArticlePreviousCoverage(
@@ -526,6 +539,14 @@ export const apiClient = {
 
   getHealth(): Promise<HealthStatus> {
     return request<HealthStatus>('/api/health')
+  },
+
+  getAISettings(): Promise<AISettings> {
+    return request<AISettings>('/api/settings/ai')
+  },
+
+  updateAISettings(patch: Partial<AISettings>): Promise<AISettings> {
+    return jsonRequest<AISettings>('/api/settings/ai', 'PUT', patch)
   },
 
   async getPrompts(): Promise<PromptSetting[]> {

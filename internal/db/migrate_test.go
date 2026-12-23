@@ -224,6 +224,7 @@ func TestMigrateIsIdempotentAndCreatesSchema(t *testing.T) {
 		"007_auth_passkeys_device_codes.sql", "008_social_voices_and_links.sql",
 		"009_feedback_social_integration.sql", "010_job_retries.sql",
 		"011_source_groups.sql",
+		"012_story_comparisons.sql",
 	}
 	if len(versions) != len(wantVersions) {
 		t.Fatalf("applied migrations = %v, want %v", versions, wantVersions)
@@ -240,7 +241,7 @@ func TestMigrateIsIdempotentAndCreatesSchema(t *testing.T) {
 		"story_clusters", "story_cluster_articles",
 		"topics", "article_topics", "feedback", "article_scores", "jobs",
 		"editions", "edition_topic_briefs", "previous_coverage_cache",
-		"prompt_overrides", "api_tokens",
+		"story_comparisons", "prompt_overrides", "api_tokens",
 		"app_settings", "users", "passkeys", "webauthn_challenges", "device_auth_codes",
 		"social_sources", "social_accounts", "social_follows", "social_posts",
 		"social_post_attachments", "social_backlink_cache",
@@ -857,6 +858,7 @@ func TestSchemaColumnInventory(t *testing.T) {
 			"created_at",
 		},
 		"previous_coverage_cache": {"target_type", "target_id", "embedding_model", "items_json", "generated_at"},
+		"story_comparisons":       {"cluster_id", "input_hash", "model", "result_json", "generated_at"},
 		"prompt_overrides":        {"key", "prompt", "updated_at"},
 		"api_tokens":              {"id", "name", "token_prefix", "token_hash", "created_at", "last_used_at", "user_id"},
 		"app_settings":            {"key", "value", "updated_at"},

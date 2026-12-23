@@ -113,6 +113,9 @@ function compareProps(overrides: Partial<StoryCompare> = {}): StoryCompare {
     offline: false,
     onToggle: vi.fn(),
     onRetry: vi.fn(),
+    generatingIds: {},
+    generateErrorsById: {},
+    onGenerate: vi.fn(),
     onShowSource: vi.fn(),
     ...overrides,
   }

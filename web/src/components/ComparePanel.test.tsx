@@ -47,6 +47,9 @@ function renderPanel(overrides: Partial<ComparePanelProps> = {}) {
     offline: false,
     buttonRef: createRef<HTMLButtonElement>(),
     onRetry: vi.fn(),
+    generating: false,
+    generateError: null,
+    onGenerate: vi.fn(),
     onShowSource: vi.fn(),
     ...overrides,
   }

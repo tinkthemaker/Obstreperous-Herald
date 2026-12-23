@@ -6,6 +6,7 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"time"
 )
@@ -277,9 +278,17 @@ type PreviousCoverage struct {
 // Values of ClusterComparison.Status and ComparisonGroup.Text.
 const (
 	ComparisonStatusNone     = "none"
+	ComparisonStatusReady    = "ready"
+	ComparisonStatusOutdated = "outdated"
 	ComparisonStatusSameText = "same_text"
 	ComparisonTextFull       = "full"
 	ComparisonTextPartial    = "partial"
+)
+
+// Values of ClusterComparison.SingleSourceSkipped.
+const (
+	ComparisonSingleSourceOff         = "off"
+	ComparisonSingleSourceUnavailable = "unavailable"
 )
 
 // ComparisonGroup is one independent source in a story, named by the article
@@ -294,13 +303,71 @@ type ComparisonGroup struct {
 	Text string `json:"text"`
 }
 
-// ClusterComparison describes how a story cluster's sources relate.
-// IndependentSourceCount is null while any source is still ungrouped.
+// ComparisonEvidence is a passage copied from the article that supports a
+// statement.
+type ComparisonEvidence struct {
+	ArticleID int64  `json:"article_id"`
+	Quote     string `json:"quote"`
+}
+
+// ComparisonStatement is one plain-text claim with a quote from each source
+// that makes it.
+type ComparisonStatement struct {
+	Text     string               `json:"text"`
+	Evidence []ComparisonEvidence `json:"evidence"`
+}
+
+// ComparisonConflict is a point on which sources give different facts.
+type ComparisonConflict struct {
+	Subject   string                `json:"subject"`
+	Positions []ComparisonStatement `json:"positions"`
+}
+
+// ComparisonSource is an article whose text was compared. Truncated means only
+// the start of the text Edition has was sent.
+type ComparisonSource struct {
+	ArticleID int64  `json:"article_id"`
+	Text      string `json:"text"`
+	Truncated bool   `json:"truncated"`
+}
+
+// ComparisonResult is a checked AI comparison. Every quote in it appears in
+// the text that was compared.
+type ComparisonResult struct {
+	Shared       []ComparisonStatement `json:"shared"`
+	SingleSource []ComparisonStatement `json:"single_source"`
+	Conflicts    []ComparisonConflict  `json:"conflicts"`
+	Sources      []ComparisonSource    `json:"sources"`
+}
+
+// ClusterComparison describes how a story cluster's sources relate, with the
+// stored AI comparison when there is one. IndependentSourceCount is null while
+// any source is still ungrouped.
 type ClusterComparison struct {
 	ClusterID              int64             `json:"cluster_id"`
 	Status                 string            `json:"status"`
+	AIAvailable            bool              `json:"ai_available"`
 	IndependentSourceCount *int              `json:"independent_source_count"`
+	ComparedSourceCount    int               `json:"compared_source_count"`
 	Groups                 []ComparisonGroup `json:"groups"`
+	Comparison             *ComparisonResult `json:"comparison"`
+	// Shortened means the model only accepted half of each source's text.
+	Shortened bool `json:"shortened"`
+	// SingleSourceChecked is false when claims that only one source makes
+	// were not checked against the others, so none are listed.
+	// SingleSourceSkipped says why.
+	SingleSourceChecked bool   `json:"single_source_checked"`
+	SingleSourceSkipped string `json:"single_source_skipped,omitempty"`
+	// NewSourceCount is how many sources joined since the comparison. It is
+	// zero unless Status is "outdated".
+	NewSourceCount int        `json:"new_source_count"`
+	GeneratedAt    *time.Time `json:"generated_at"`
+}
+
+// AISettings are the reader's choices about AI features.
+type AISettings struct {
+	CheckSingleSource   bool `json:"check_single_source"`
+	ComparisonTextLimit int  `json:"comparison_text_limit"`
 }
 
 // SearchQuery parameterizes a unified FTS, semantic, or hybrid search request.
@@ -677,6 +744,23 @@ type Decider interface {
 type TextGenerator interface {
 	GenerateJSON(ctx context.Context, model string, instructions string, input string, out any) error
 }
+
+// TokenUsage is what a provider reported about one request. Zero means it
+// reported nothing.
+type TokenUsage struct {
+	InputTokens int
+}
+
+// MeteredTextGenerator is a TextGenerator that also reports token usage, which
+// is the only sign that a server silently cut an input that was too long.
+type MeteredTextGenerator interface {
+	TextGenerator
+	GenerateJSONWithUsage(ctx context.Context, model string, instructions string, input string, out any) (TokenUsage, error)
+}
+
+// ErrInputTooLong marks a request the provider rejected because the input does
+// not fit the model's context window.
+var ErrInputTooLong = errors.New("input too long for the model")
 
 // JobEnqueuer adds durable jobs to the Postgres queue.
 type JobEnqueuer interface {

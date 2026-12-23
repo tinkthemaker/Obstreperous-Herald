@@ -1061,6 +1061,52 @@ describe('App', () => {
     expect(screen.queryByRole('region', { name: 'Compare coverage' })).toBeNull()
   })
 
+  it('compares facts only when asked and shows the result', async () => {
+    const groups = [
+      { article_id: 2, text: 'full' },
+      { article_id: 3, text: 'full' },
+    ]
+    let generated = 0
+    await renderLoadedApp(
+      readerRoutes({
+        'GET /api/clusters/100/comparison': () =>
+          jsonResponse({ cluster_id: 100, status: 'none', ai_available: true, groups }),
+        'POST /api/clusters/100/comparison': () => {
+          generated += 1
+          return jsonResponse({
+            cluster_id: 100,
+            status: 'ready',
+            ai_available: true,
+            compared_source_count: 2,
+            groups,
+            comparison: {
+              shared: [
+                {
+                  text: 'Both report the launch.',
+                  evidence: [
+                    { article_id: 2, quote: 'the launch happened on Monday' },
+                    { article_id: 3, quote: 'it launched on Monday morning' },
+                  ],
+                },
+              ],
+              single_source: [],
+              conflicts: [],
+              sources: [],
+            },
+          })
+        },
+      }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Compare' }))
+    const panel = screen.getByRole('region', { name: 'Compare coverage' })
+    const button = await within(panel).findByRole('button', { name: 'Compare facts' })
+    expect(generated).toBe(0)
+    fireEvent.click(button)
+    fireEvent.click(await within(panel).findByRole('button', { name: /Both report the launch/ }))
+    expect(within(panel).getByText('it launched on Monday morning')).toBeInTheDocument()
+    expect(generated).toBe(1)
+  })
+
   it('reloads an open comparison when the story gains a source', async () => {
     let calls = 0
     let grown = false

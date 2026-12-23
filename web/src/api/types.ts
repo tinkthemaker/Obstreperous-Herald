@@ -223,11 +223,50 @@ export interface ComparisonGroup {
   text: 'full' | 'partial'
 }
 
+export interface ComparisonEvidence {
+  article_id: number
+  quote: string
+}
+
+/** A claim in plain text, with a quote from each source that makes it. */
+export interface ComparisonStatement {
+  text: string
+  evidence: ComparisonEvidence[]
+}
+
+export interface ComparisonConflict {
+  subject: string
+  positions: ComparisonStatement[]
+}
+
+export interface ComparisonResult {
+  shared: ComparisonStatement[]
+  single_source: ComparisonStatement[]
+  conflicts: ComparisonConflict[]
+  sources: Array<{ article_id: number; text: 'full' | 'partial'; truncated: boolean }>
+}
+
+/** Copies saved by earlier versions lack the optional fields. */
 export interface ClusterComparison {
   cluster_id: number
-  status: 'none' | 'same_text'
+  status: 'none' | 'ready' | 'outdated' | 'same_text'
   independent_source_count: number | null
   groups: ComparisonGroup[]
+  ai_available?: boolean
+  compared_source_count?: number
+  comparison?: ComparisonResult | null
+  /** The model only accepted half of each source's text. */
+  shortened?: boolean
+  single_source_checked?: boolean
+  /** Why claims that only one source makes are not listed. */
+  single_source_skipped?: 'off' | 'unavailable'
+  new_source_count?: number
+  generated_at?: string | null
+}
+
+export interface AISettings {
+  check_single_source: boolean
+  comparison_text_limit: number
 }
 
 export interface DiscoveredFeed {

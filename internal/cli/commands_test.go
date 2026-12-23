@@ -239,6 +239,23 @@ func TestCLISearchArticleStreamClusterFeedbackCoverage(t *testing.T) {
 		}
 	}
 
+	res = c.runAPI("compare", fmtInt(clusterID))
+	if res.code != cli.ExitOK {
+		t.Fatalf("compare exit = %d, stderr = %s", res.code, res.stderr)
+	}
+	if got := decodeJSONMap(t, res.stdout); got["status"] != "none" || got["ai_available"] != true {
+		t.Fatalf("compare output = %v", got)
+	}
+	// Only a request to compare groups the sources first, and these turn out
+	// to be one source.
+	res = c.runAPI("compare", fmtInt(clusterID), "--generate")
+	if res.code != cli.ExitOK {
+		t.Fatalf("compare --generate exit = %d, stderr = %s", res.code, res.stderr)
+	}
+	if got := decodeJSONMap(t, res.stdout); got["status"] != "same_text" {
+		t.Fatalf("compare --generate output = %v", got)
+	}
+
 	// Stream filters.
 	res = c.runAPI("stream", "--scope", "feed", "--id", fmtInt(feedID), "--filter", "unread", "--sort", "chrono", "--limit", "5", "--q", "rust")
 	if res.code != cli.ExitOK {
@@ -598,7 +615,7 @@ func TestCLIFeedsTopicsPromptsEditionsSchemaGuideHelp(t *testing.T) {
 			}
 		}
 	}
-	for _, name := range []string{"auth", "health", "save", "saved", "edition", "stream", "search", "article", "cluster", "feedback", "coverage", "feeds", "topics", "prompts", "schema", "agent-guide"} {
+	for _, name := range []string{"auth", "health", "save", "saved", "edition", "stream", "search", "article", "cluster", "feedback", "coverage", "compare", "feeds", "topics", "prompts", "schema", "agent-guide"} {
 		if _, ok := commandNames[name]; !ok {
 			t.Fatalf("schema missing command %q", name)
 		}
@@ -624,7 +641,7 @@ func TestCLIFeedsTopicsPromptsEditionsSchemaGuideHelp(t *testing.T) {
 		{"stream"}, {"stream", "mark-all-read"}, {"search"},
 		{"article"}, {"article", "get"}, {"article", "read"}, {"article", "unread"}, {"article", "save"}, {"article", "unsave"},
 		{"cluster"}, {"cluster", "read"}, {"cluster", "unread"}, {"feedback"},
-		{"coverage"}, {"coverage", "article"}, {"coverage", "cluster"},
+		{"coverage"}, {"coverage", "article"}, {"coverage", "cluster"}, {"compare"},
 		{"feeds"}, {"feeds", "list"}, {"feeds", "discover"}, {"feeds", "add"}, {"feeds", "update"}, {"feeds", "delete"}, {"feeds", "opml-export"}, {"feeds", "opml-import"},
 		{"topics"}, {"topics", "list"}, {"topics", "create"}, {"topics", "preview"}, {"topics", "update"}, {"topics", "delete"},
 		{"prompts"}, {"prompts", "list"}, {"prompts", "get"}, {"prompts", "set"}, {"prompts", "reset"},
