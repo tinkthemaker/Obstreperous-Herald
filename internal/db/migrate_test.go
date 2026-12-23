@@ -223,6 +223,7 @@ func TestMigrateIsIdempotentAndCreatesSchema(t *testing.T) {
 		"004_prompt_settings.sql", "005_read_it_later.sql", "006_feed_unsubscribe.sql",
 		"007_auth_passkeys_device_codes.sql", "008_social_voices_and_links.sql",
 		"009_feedback_social_integration.sql", "010_job_retries.sql",
+		"011_source_groups.sql",
 	}
 	if len(versions) != len(wantVersions) {
 		t.Fatalf("applied migrations = %v, want %v", versions, wantVersions)
@@ -835,9 +836,12 @@ func TestSchemaColumnInventory(t *testing.T) {
 			"id", "headline", "overview_md", "overview_html", "embedding_model",
 			"centroid_dims", "centroid", "first_published_at", "last_published_at",
 			"article_count", "distinct_feed_count", "overview_article_count",
-			"overview_updated_at", "created_at", "updated_at",
+			"overview_updated_at", "created_at", "updated_at", "independent_source_count",
 		},
-		"story_cluster_articles": {"cluster_id", "article_id", "match_score", "added_at"},
+		"story_cluster_articles": {
+			"cluster_id", "article_id", "match_score", "added_at",
+			"source_group_id", "source_group_reason",
+		},
 		"topics": {
 			"id", "slug", "name", "description", "embedding_model", "centroid_dims",
 			"centroid", "status", "created_at", "updated_at", "source", "prompt",

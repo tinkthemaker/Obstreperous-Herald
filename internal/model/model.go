@@ -77,6 +77,13 @@ type Article struct {
 	FeedbackValue       int16           `json:"feedback_value"`
 	FollowedSharerCount int             `json:"followed_sharer_count,omitempty"`
 	SocialLinkPlatforms []string        `json:"social_link_platforms,omitempty"`
+	// SourceGroupID is the earliest article in the same story that this one
+	// shares its source with, or this article's own ID when it is that one. It
+	// is nil when not computed yet.
+	SourceGroupID *int64 `json:"source_group_id,omitempty"`
+	// SourceGroupReason says how this article matches SourceGroupID:
+	// "canonical_url", "same_feed", "reprint", or "link_post".
+	SourceGroupReason string `json:"source_group_reason,omitempty"`
 }
 
 // SavedMeta holds optional read-it-later metadata inside articles.source_meta.
@@ -141,33 +148,36 @@ type Feedback struct {
 // StreamItem is one row in a reading stream: a story cluster or a standalone
 // article. Kind is "cluster" or "article".
 type StreamItem struct {
-	Kind              string              `json:"kind"`
-	ID                int64               `json:"id"`
-	Headline          string              `json:"headline"`
-	OverviewHTML      string              `json:"overview_html,omitempty"`
-	Snippet           string              `json:"snippet,omitempty"`
-	PreviewHTML       string              `json:"preview_html,omitempty"`
-	ImageURL          string              `json:"image_url,omitempty"`
-	PublishedAt       time.Time           `json:"published_at"`
-	FeedID            int64               `json:"feed_id,omitempty"`
-	FeedTitle         string              `json:"feed_title,omitempty"`
-	FeedKind          string              `json:"feed_kind,omitempty"`
-	URL               string              `json:"url,omitempty"`
-	Author            string              `json:"author,omitempty"`
-	IsRead            bool                `json:"is_read"`
-	IsSaved           bool                `json:"is_saved"`
-	SavedAt           *time.Time          `json:"saved_at,omitempty"`
-	Note              string              `json:"note,omitempty"`
-	ExtractionStatus  string              `json:"extraction_status,omitempty"`
-	IsDimmed          bool                `json:"is_dimmed"`
-	AffinityScore     float32             `json:"affinity_score"`
-	RankScore         float64             `json:"rank_score"`
-	FeedbackValue     int16               `json:"feedback_value"`
-	DistinctFeedCount int                 `json:"distinct_feed_count"`
-	ArticleCount      int                 `json:"article_count"`
-	Topics            []TopicBadge        `json:"topics,omitempty"`
-	Articles          []Article           `json:"articles,omitempty"`
-	Voices            *StoryVoicesSummary `json:"voices,omitempty"`
+	Kind              string     `json:"kind"`
+	ID                int64      `json:"id"`
+	Headline          string     `json:"headline"`
+	OverviewHTML      string     `json:"overview_html,omitempty"`
+	Snippet           string     `json:"snippet,omitempty"`
+	PreviewHTML       string     `json:"preview_html,omitempty"`
+	ImageURL          string     `json:"image_url,omitempty"`
+	PublishedAt       time.Time  `json:"published_at"`
+	FeedID            int64      `json:"feed_id,omitempty"`
+	FeedTitle         string     `json:"feed_title,omitempty"`
+	FeedKind          string     `json:"feed_kind,omitempty"`
+	URL               string     `json:"url,omitempty"`
+	Author            string     `json:"author,omitempty"`
+	IsRead            bool       `json:"is_read"`
+	IsSaved           bool       `json:"is_saved"`
+	SavedAt           *time.Time `json:"saved_at,omitempty"`
+	Note              string     `json:"note,omitempty"`
+	ExtractionStatus  string     `json:"extraction_status,omitempty"`
+	IsDimmed          bool       `json:"is_dimmed"`
+	AffinityScore     float32    `json:"affinity_score"`
+	RankScore         float64    `json:"rank_score"`
+	FeedbackValue     int16      `json:"feedback_value"`
+	DistinctFeedCount int        `json:"distinct_feed_count"`
+	// IndependentSourceCount is how many of the sources do not share text with
+	// another. It is nil when not computed yet.
+	IndependentSourceCount *int                `json:"independent_source_count,omitempty"`
+	ArticleCount           int                 `json:"article_count"`
+	Topics                 []TopicBadge        `json:"topics,omitempty"`
+	Articles               []Article           `json:"articles,omitempty"`
+	Voices                 *StoryVoicesSummary `json:"voices,omitempty"`
 }
 
 // StreamQuery parameterizes a reading-stream request. Scope is "all", "topic",
@@ -398,22 +408,23 @@ type DeviceAuthToken struct {
 // SyncCluster is the compact cluster record synced into the browser's local
 // IndexedDB store. Member articles live once in SyncSnapshot.Articles.
 type SyncCluster struct {
-	ID                int64        `json:"id"`
-	Headline          string       `json:"headline"`
-	OverviewHTML      string       `json:"overview_html,omitempty"`
-	ImageURL          string       `json:"image_url,omitempty"`
-	PublishedAt       time.Time    `json:"published_at"`
-	UpdatedAt         time.Time    `json:"updated_at"`
-	IsRead            bool         `json:"is_read"`
-	IsSaved           bool         `json:"is_saved"`
-	IsDimmed          bool         `json:"is_dimmed"`
-	AffinityScore     float32      `json:"affinity_score"`
-	FeedbackValue       int16        `json:"feedback_value"`
-	DistinctFeedCount   int          `json:"distinct_feed_count"`
-	ArticleCount        int          `json:"article_count"`
-	FollowedSharerCount int          `json:"followed_sharer_count,omitempty"`
-	Topics            []TopicBadge `json:"topics,omitempty"`
-	ArticleIDs        []int64      `json:"article_ids"`
+	ID                     int64        `json:"id"`
+	Headline               string       `json:"headline"`
+	OverviewHTML           string       `json:"overview_html,omitempty"`
+	ImageURL               string       `json:"image_url,omitempty"`
+	PublishedAt            time.Time    `json:"published_at"`
+	UpdatedAt              time.Time    `json:"updated_at"`
+	IsRead                 bool         `json:"is_read"`
+	IsSaved                bool         `json:"is_saved"`
+	IsDimmed               bool         `json:"is_dimmed"`
+	AffinityScore          float32      `json:"affinity_score"`
+	FeedbackValue          int16        `json:"feedback_value"`
+	DistinctFeedCount      int          `json:"distinct_feed_count"`
+	IndependentSourceCount *int         `json:"independent_source_count,omitempty"`
+	ArticleCount           int          `json:"article_count"`
+	FollowedSharerCount    int          `json:"followed_sharer_count,omitempty"`
+	Topics                 []TopicBadge `json:"topics,omitempty"`
+	ArticleIDs             []int64      `json:"article_ids"`
 }
 
 // SyncSnapshot is the full or incremental delta payload returned by GET /api/sync

@@ -211,3 +211,17 @@ func TestSanitizeHTMLStripsDangerousElementsAndSchemes(t *testing.T) {
 		t.Errorf("safe link was dropped: %s", clean)
 	}
 }
+
+func TestPlainTextWithoutQuotes(t *testing.T) {
+	for in, want := range map[string]string{
+		"<p>Mine &amp; yours</p><blockquote><p>Theirs</p><blockquote>Older</blockquote></blockquote><p>Mine again</p>": "Mine & yours Mine again",
+		"<p>She said <q>no <em>way</em></q> twice.</p>":                                                                "She said twice.",
+		"<blockquote>All quoted</blockquote>":                                                                          "",
+		"Plain text":                                                                                                   "Plain text",
+		"":                                                                                                             "",
+	} {
+		if got := PlainTextWithoutQuotes(in); got != want {
+			t.Errorf("PlainTextWithoutQuotes(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

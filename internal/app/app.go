@@ -76,6 +76,9 @@ const (
 	socialBacklinkBatchLimit = 15
 	// retentionInterval is how often automatic retention runs when enabled.
 	retentionInterval = 24 * time.Hour
+	// sourceSweepInterval is how often stories missing an independent source
+	// count are filled in.
+	sourceSweepInterval = 10 * time.Minute
 	// jobCleanupInterval is how often finished jobs are cleaned up.
 	jobCleanupInterval = 24 * time.Hour
 )
@@ -274,7 +277,7 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 	stream := service.NewStreamService(d).WithEditions(editionService).WithSocial(socialService)
 	searchService := service.NewSearchService(d, coverageEmbedder, cfg.EmbedModel, stream)
 	mutations := service.NewMutationService(d, ranker)
-	retentionService := service.NewRetentionService(d)
+	retentionService := service.NewRetentionService(d).WithSourceGroups(clusterer.SourceGroups())
 	feedService := service.NewFeedService(d, discoverer, poller, opml).
 		WithEmbedModel(cfg.EmbedModel)
 	topicService := service.NewTopicService(d, queue)
@@ -512,6 +515,9 @@ func (a *App) registerHandlers() {
 		}
 		if err := a.Hydrator.HydrateArticle(ctx, p.ArticleID); err != nil {
 			return fmt.Errorf("hydrate article %d: %w", p.ArticleID, err)
+		}
+		if err := a.Clusterer.SourceGroups().RecomputeArticle(ctx, p.ArticleID); err != nil && ctx.Err() == nil {
+			slog.Warn("group sources after fetching article", "article_id", p.ArticleID, "error", err)
 		}
 		if !a.aiReady {
 			return nil
@@ -835,6 +841,12 @@ func (a *App) RunServer(ctx context.Context) error {
 		a.runJobCleanup(ctx)
 	}()
 
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		a.runSourceSweep(ctx)
+	}()
+
 	if a.Cfg.RetentionEnabled() {
 		wg.Add(1)
 		go func() {
@@ -946,6 +958,34 @@ func (a *App) cleanupFinishedJobs(ctx context.Context) {
 	}
 	if deleted > 0 {
 		slog.Info("cleaned up finished jobs", "deleted", deleted)
+	}
+}
+
+// runSourceSweep fills in missing independent source counts at startup and
+// every sourceSweepInterval. The first pass covers stories from before an
+// upgrade. It needs no AI provider.
+func (a *App) runSourceSweep(ctx context.Context) {
+	a.sweepSourceGroups(ctx)
+
+	ticker := time.NewTicker(sourceSweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			a.sweepSourceGroups(ctx)
+		}
+	}
+}
+
+func (a *App) sweepSourceGroups(ctx context.Context) {
+	updated, err := a.Clusterer.SourceGroups().Sweep(ctx, time.Now().Add(-clustering.SourceGroupWindow))
+	if err != nil && ctx.Err() == nil {
+		slog.Error("group story sources", "error", err)
+	}
+	if updated > 0 {
+		slog.Info("grouped story sources", "stories", updated)
 	}
 }
 

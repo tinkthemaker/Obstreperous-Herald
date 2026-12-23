@@ -1073,6 +1073,8 @@ type clusterRow struct {
 	overviewHTML  string
 	lastPublished time.Time
 	feedbackValue int16
+	// independentSources is nil when not computed yet.
+	independentSources *int
 }
 
 // loadClusterEntries loads the cluster items matching a stream scope, with
@@ -1120,7 +1122,7 @@ func (s *StreamService) loadClusterEntries(ctx context.Context, q model.StreamQu
 	}
 
 	sql := `SELECT sc.id, sc.headline, COALESCE(sc.overview_html, ''), sc.last_published_at,
-	COALESCE(cf.value, 0)
+	COALESCE(cf.value, 0), sc.independent_source_count
 FROM story_clusters sc
 LEFT JOIN feedback cf ON cf.target_type = 'cluster' AND cf.target_id = sc.id
 WHERE ` + strings.Join(conditions, "\n  AND ") +
@@ -1138,7 +1140,7 @@ WHERE ` + strings.Join(conditions, "\n  AND ") +
 	for rows.Next() {
 		var cluster clusterRow
 		var feedback int
-		if err := rows.Scan(&cluster.id, &cluster.headline, &cluster.overviewHTML, db.ScanTime(&cluster.lastPublished), &feedback); err != nil {
+		if err := rows.Scan(&cluster.id, &cluster.headline, &cluster.overviewHTML, db.ScanTime(&cluster.lastPublished), &feedback, &cluster.independentSources); err != nil {
 			return nil, fmt.Errorf("scan stream cluster: %w", err)
 		}
 		cluster.feedbackValue = int16(feedback)
@@ -1177,7 +1179,8 @@ func (s *StreamService) loadClusterMembers(ctx context.Context, clusterIDs []int
 	}
 
 	rows, err := s.db.Query(ctx, `SELECT sca.cluster_id, `+streamArticleColumns+`,
-	COALESCE(length(NULLIF(a.extracted_text, '')), length(a.content_text), 0)
+	COALESCE(length(NULLIF(a.extracted_text, '')), length(a.content_text), 0),
+	sca.source_group_id, COALESCE(sca.source_group_reason, '')
 FROM story_cluster_articles sca
 JOIN articles a ON a.id = sca.article_id
 JOIN feeds f ON f.id = a.feed_id
@@ -1194,12 +1197,16 @@ WHERE sca.cluster_id IN (SELECT value FROM json_each(?))`, db.JSONInt64s(cluster
 		var clusterID int64
 		var scan streamArticleScan
 		var richness int
+		var sourceGroupID *int64
+		var sourceGroupReason string
 		dests := append([]any{&clusterID}, scan.dests()...)
-		dests = append(dests, &richness)
+		dests = append(dests, &richness, &sourceGroupID, &sourceGroupReason)
 		if err := rows.Scan(dests...); err != nil {
 			return nil, fmt.Errorf("scan cluster member: %w", err)
 		}
 		member := clusterMember{article: scan.articleValue(), richness: richness}
+		member.article.SourceGroupID = sourceGroupID
+		member.article.SourceGroupReason = sourceGroupReason
 		members[clusterID] = append(members[clusterID], member)
 		articleIDs = append(articleIDs, member.article.ID)
 	}
@@ -1258,6 +1265,7 @@ func buildClusterStreamItem(cluster clusterRow, members []clusterMember) model.S
 	}
 
 	item.DistinctFeedCount = len(feedIDs)
+	item.IndependentSourceCount = cluster.independentSources
 	item.IsRead = allRead
 	item.IsSaved = anySaved
 	item.IsDimmed = cluster.feedbackValue == -1 || anyDimmed
@@ -1340,6 +1348,43 @@ func (s *StreamService) loadArticleTopics(ctx context.Context, articleIDs []int6
 	return topics, nil
 }
 
+// loadSourceGroups fills in the source group of every article that belongs to
+// a story cluster.
+func (s *StreamService) loadSourceGroups(ctx context.Context, articles []model.Article) error {
+	if len(articles) == 0 {
+		return nil
+	}
+	ids := make([]int64, len(articles))
+	index := make(map[int64]int, len(articles))
+	for i := range articles {
+		ids[i] = articles[i].ID
+		index[articles[i].ID] = i
+	}
+	rows, err := s.db.Query(ctx, `
+		SELECT article_id, source_group_id, COALESCE(source_group_reason, '')
+		FROM story_cluster_articles
+		WHERE article_id IN (SELECT value FROM json_each(?)) AND source_group_id IS NOT NULL`,
+		db.JSONInt64s(ids))
+	if err != nil {
+		return fmt.Errorf("query source groups: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var articleID, groupID int64
+		var reason string
+		if err := rows.Scan(&articleID, &groupID, &reason); err != nil {
+			return fmt.Errorf("scan source group: %w", err)
+		}
+		article := &articles[index[articleID]]
+		article.SourceGroupID = &groupID
+		article.SourceGroupReason = reason
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate source groups: %w", err)
+	}
+	return nil
+}
+
 // GetArticle returns one article with its feed title, topic badges, and
 // derived scoring state.
 func (s *StreamService) GetArticle(ctx context.Context, id int64) (*model.Article, error) {
@@ -1357,6 +1402,11 @@ func (s *StreamService) GetArticle(ctx context.Context, id int64) (*model.Articl
 		return nil, err
 	}
 	article.Topics = topics[article.ID]
+	single := []model.Article{article}
+	if err := s.loadSourceGroups(ctx, single); err != nil {
+		return nil, err
+	}
+	article = single[0]
 	article.ImageURL = leadImageURL(article.URL, article.ContentHTML, article.ExtractedHTML)
 	if article.ImageURL == "" {
 		article.ImageURL = sourceMetaImageURL(article.SourceMeta)

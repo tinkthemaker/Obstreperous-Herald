@@ -174,6 +174,35 @@ function installDesktopViewport(): void {
 }
 
 describe('StreamList', () => {
+  it('shows fewer independent sources, explains them, and marks copies', () => {
+    const [original, copy] = makeCluster().articles
+    const cluster = makeCluster({
+      independent_source_count: 1,
+      articles: [
+        { ...original, source_group_id: 201 },
+        { ...copy, feed_id: 2, source_group_id: 201, source_group_reason: 'reprint' },
+      ],
+    })
+    render(<StreamList {...baseProps([cluster])} />)
+
+    const label = screen.getByRole('button', { name: '2 sources, 1 independent' })
+    expect(label).toHaveAttribute('aria-expanded', 'false')
+    const help = document.getElementById(label.getAttribute('aria-controls') ?? '')
+    expect(help).not.toBeVisible()
+    fireEvent.click(label)
+    expect(label).toHaveAttribute('aria-expanded', 'true')
+    expect(help).toBeVisible()
+    expect(help).toHaveTextContent('Rewritten copies can still count as independent.')
+    expect(screen.getAllByText(/^Same text as/)).toHaveLength(1)
+    expect(screen.getByText('Same text as Techmeme')).toBeInTheDocument()
+  })
+
+  it.each([undefined, null, 2])('keeps the plain source count when independent is %s', (count) => {
+    render(<StreamList {...baseProps([makeCluster({ independent_source_count: count })])} />)
+    expect(screen.getByText('2 sources')).toBeInTheDocument()
+    expect(screen.queryByText(/independent/)).not.toBeInTheDocument()
+  })
+
   it('TestClusterExpandsOverviewAndNestedThreeLineBriefs', () => {
     const cluster = makeCluster()
 

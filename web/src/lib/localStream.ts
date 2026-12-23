@@ -466,6 +466,7 @@ export function queryLocalStream(
         ),
         feedback_value: cluster.feedback_value,
         distinct_feed_count: cluster.distinct_feed_count,
+        independent_source_count: cluster.independent_source_count,
         article_count: members.length,
         topics: cluster.topics ?? [],
         articles: members,

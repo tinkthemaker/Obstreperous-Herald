@@ -953,3 +953,38 @@ func TestSavedServicePersistsBookmarkWhenExtractionFails(t *testing.T) {
 		})
 	}
 }
+
+// Saving a feed article fetches its full page. The page's own links must not
+// replace the feed's, or an excerpt that cites another report would look like
+// a post that only links to it.
+func TestSavedFeedArticleKeepsFeedLinksAndRegroupsSources(t *testing.T) {
+	d := db.NewTestDB(t)
+	ctx := context.Background()
+	svc, _ := newSavedTestService(t, d, http.DefaultClient, &savedEnqueuer{}, false)
+	articleID := seedArticle(t, d, seedFeed(t, d, "Outlet"), articleSpec{Title: "Report", ContentText: "Short excerpt.", PublishedAt: time.Now()})
+	seedCluster(t, d, "Story", time.Now(), articleID)
+	execSeed(t, d, `UPDATE story_cluster_articles SET source_group_id = article_id`)
+	execSeed(t, d, `UPDATE articles SET canonical_url = url, linked_urls = '["https://feed.example.com/story/1"]' WHERE id = ?`, articleID)
+
+	page := strings.Replace(readableSavedPage("Report", "reportword"), "<p>",
+		`<p><a href="https://rival.example.com/story/2">Rival report</a> `, 1)
+	result, err := svc.SaveURL(ctx, service.SaveURLInput{URL: "https://example.com/articles/report", ContentHTML: page})
+	if err != nil {
+		t.Fatalf("SaveURL: %v", err)
+	}
+	if result.Article.ID != articleID || !strings.Contains(result.Article.ExtractedHTML, "rival.example.com") {
+		t.Fatalf("saved article %d without the fetched page", result.Article.ID)
+	}
+	var links string
+	var ungrouped bool
+	if err := d.QueryRow(ctx, `SELECT a.linked_urls, sca.source_group_id IS NULL
+		FROM articles a JOIN story_cluster_articles sca ON sca.article_id = a.id WHERE a.id = ?`, articleID).Scan(&links, &ungrouped); err != nil {
+		t.Fatal(err)
+	}
+	if links != `["https://feed.example.com/story/1"]` {
+		t.Errorf("linked_urls = %s, want the feed's link", links)
+	}
+	if !ungrouped {
+		t.Error("fetched text kept its old source group")
+	}
+}

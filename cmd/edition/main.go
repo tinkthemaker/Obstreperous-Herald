@@ -87,6 +87,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return runRecluster(args[1:], stdout, stderr)
 	case "embed-backfill":
 		return runEmbedBackfill(args[1:], stdout, stderr)
+	case "source-groups":
+		return runSourceGroups(args[1:], stdout, stderr)
 	case "retry-jobs":
 		return runRetryJobs(args[1:], stdout, stderr)
 	case "prune":
@@ -240,7 +242,7 @@ func runPrune(args []string, stdout, stderr io.Writer) int {
 	}
 	defer d.Close()
 
-	result, err := service.NewRetentionService(d).Prune(ctx, service.PruneOptions{
+	result, err := service.NewRetentionService(d).WithSourceGroups(clustering.NewSourceGrouper(d)).Prune(ctx, service.PruneOptions{
 		ArticleDays:       *days,
 		UnreadArticleDays: *unreadDays,
 		SocialDays:        *socialDays,
@@ -831,6 +833,56 @@ func runEmbedBackfill(args []string, stdout, stderr io.Writer) int {
 	}
 
 	fmt.Fprintf(stdout, "Backfill complete: %d embedded in this run.\n", embedded)
+	return 0
+}
+
+// runSourceGroups writes an HTML report of the articles the source grouping
+// rule merges and nearly merges, for checking the rule against a real archive.
+func runSourceGroups(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("source-groups", flag.ContinueOnError)
+	days := fs.Int("days", 30, "story window in days")
+	out := fs.String("out", "", "report file to write (required)")
+	if code, ok := parseFlags(fs, args, stderr); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "edition source-groups: unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
+	if *out == "" {
+		fmt.Fprintln(stderr, "edition source-groups: --out is required")
+		return 2
+	}
+	if *days <= 0 {
+		fmt.Fprintln(stderr, "edition source-groups: --days must be positive")
+		return 2
+	}
+
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(stderr, "edition source-groups: load config: %v\n", err)
+		return 1
+	}
+	ctx := context.Background()
+	d, err := openDatabase(ctx, cfg)
+	if err != nil {
+		fmt.Fprintf(stderr, "edition source-groups: %v\n", err)
+		return 1
+	}
+	defer d.Close()
+
+	var page bytes.Buffer
+	summary, err := clustering.WriteSourceReport(ctx, d, *days, time.Now(), &page)
+	if err != nil {
+		fmt.Fprintf(stderr, "edition source-groups: %v\n", err)
+		return 1
+	}
+	if err := os.WriteFile(*out, page.Bytes(), 0o600); err != nil {
+		fmt.Fprintf(stderr, "edition source-groups: write report: %v\n", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "Checked %d stories: %d merged pairs, %d near misses, %d link posts near the word limit.\nreport: %s\n",
+		summary.Clusters, summary.Merged, summary.NearMisses, summary.LinkPosts, *out)
 	return 0
 }
 

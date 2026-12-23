@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -20,12 +21,25 @@ const (
 // RetentionService deletes old articles, social posts, and stale derived rows
 // according to the configured retention windows.
 type RetentionService struct {
-	db *db.DB
+	db           *db.DB
+	sourceGroups SourceRegrouper
+}
+
+// SourceRegrouper recounts a story cluster's independent sources.
+type SourceRegrouper interface {
+	RecomputeCluster(ctx context.Context, clusterID int64) error
 }
 
 // NewRetentionService returns a RetentionService backed by d.
 func NewRetentionService(d *db.DB) *RetentionService {
 	return &RetentionService{db: d}
+}
+
+// WithSourceGroups makes pruning recount the independent sources of every
+// story that lost an article. Without it those counts are cleared.
+func (s *RetentionService) WithSourceGroups(groups SourceRegrouper) *RetentionService {
+	s.sourceGroups = groups
+	return s
 }
 
 // PruneOptions controls one retention pass. Zero or negative day limits skip
@@ -125,6 +139,7 @@ func (s *RetentionService) pruneArticles(ctx context.Context, opts PruneOptions,
 	updatedClusters := make(map[int64]struct{})
 	defer func() {
 		res.ClustersUpdated = len(updatedClusters)
+		s.regroupSources(ctx, updatedClusters)
 	}()
 	for {
 		tx, err := s.db.Begin(ctx)
@@ -230,6 +245,22 @@ func (s *RetentionService) pruneArticles(ctx context.Context, opts PruneOptions,
 	}
 }
 
+// regroupSources recounts independent sources once pruning has committed. The
+// count is derived data, so a failure leaves it unknown and is only logged.
+func (s *RetentionService) regroupSources(ctx context.Context, clusterIDs map[int64]struct{}) {
+	if s.sourceGroups == nil {
+		return
+	}
+	for clusterID := range clusterIDs {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := s.sourceGroups.RecomputeCluster(ctx, clusterID); err != nil {
+			slog.Warn("group cluster sources after retention", "cluster_id", clusterID, "error", err)
+		}
+	}
+}
+
 func recomputeCluster(ctx context.Context, tx *db.Tx, clusterID int64, res *PruneResult, updatedClusters map[int64]struct{}) error {
 	var (
 		count, feedCount int
@@ -254,10 +285,18 @@ func recomputeCluster(ctx context.Context, tx *db.Tx, clusterID int64, res *Prun
 	if _, err := tx.Exec(ctx, `
 		UPDATE story_clusters
 		SET article_count = ?, distinct_feed_count = ?,
-		    first_published_at = ?, last_published_at = ?, updated_at = ?
+		    first_published_at = ?, last_published_at = ?, updated_at = ?,
+		    independent_source_count = NULL
 		WHERE id = ?`,
 		count, feedCount, first.String, last.String, db.Now(), clusterID); err != nil {
 		return fmt.Errorf("update cluster %d membership: %w", clusterID, err)
+	}
+	// A group may be named after an article that was just deleted.
+	if _, err := tx.Exec(ctx, `
+		UPDATE story_cluster_articles
+		SET source_group_id = NULL, source_group_reason = NULL
+		WHERE cluster_id = ?`, clusterID); err != nil {
+		return fmt.Errorf("reset source groups of cluster %d: %w", clusterID, err)
 	}
 	updatedClusters[clusterID] = struct{}{}
 	return nil

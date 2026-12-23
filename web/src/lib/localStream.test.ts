@@ -131,6 +131,18 @@ const baseCorpus: LocalCorpus = {
 }
 
 describe('queryLocalStream', () => {
+  it('carries independent source counts and leaves older cached stories unknown', () => {
+    const query = { scope: 'all', sort: 'ranked', filter: 'unread' } as const
+    const counted = queryLocalStream(
+      { ...baseCorpus, clusters: [{ ...cluster, independent_source_count: 1 }] },
+      query,
+      NOW,
+    )
+    expect(counted.page.items[0].independent_source_count).toBe(1)
+    const cached = queryLocalStream(baseCorpus, query, NOW)
+    expect(cached.page.items[0].independent_source_count).toBeUndefined()
+  })
+
   it('filters by topic, feed, saved, unread/all, and full-text search offline', () => {
     // All unread: cluster 100 + standalone 20 (article 30 is read, 10 & 11 are clustered).
     const allUnread = queryLocalStream(

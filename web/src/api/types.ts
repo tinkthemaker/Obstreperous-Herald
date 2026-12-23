@@ -42,6 +42,8 @@ export interface Article {
   followed_sharer_count?: number
   topics: TopicBadge[]
   social_link_platforms?: string[]
+  source_group_id?: number
+  source_group_reason?: string
 }
 
 export interface StreamItem {
@@ -68,6 +70,7 @@ export interface StreamItem {
   rank_score: number
   feedback_value: -1 | 0 | 1
   distinct_feed_count: number
+  independent_source_count?: number | null
   article_count: number
   topics: TopicBadge[]
   articles: Article[]
@@ -356,6 +359,7 @@ export interface SyncCluster {
   affinity_score: number
   feedback_value: -1 | 0 | 1
   distinct_feed_count: number
+  independent_source_count?: number | null
   article_count: number
   followed_sharer_count?: number
   topics?: TopicBadge[]

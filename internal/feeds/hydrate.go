@@ -157,6 +157,16 @@ func (h *Hydrator) HydrateArticle(ctx context.Context, articleID int64) error {
 			WHERE id = ?`,
 			extracted.ExtractedHTML, extracted.ExtractedText, sourceMetaJSON,
 			title, author, updatedAt, articleID)
+		if err != nil {
+			return err
+		}
+		// The new text may match other sources in its story. Clearing the
+		// group makes the source group sweep look again even if the caller's
+		// own attempt fails.
+		_, err = tx.Exec(ctx, `
+			UPDATE story_cluster_articles
+			SET source_group_id = NULL, source_group_reason = NULL
+			WHERE article_id = ?`, articleID)
 	} else {
 		_, err = tx.Exec(ctx, `
 			UPDATE articles

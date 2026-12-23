@@ -289,6 +289,9 @@ var derivedSQLiteTables = map[string]bool{
 var sqliteOnlyColumns = map[string]map[string]bool{
 	"feeds": {"unsubscribed_at": true},    // soft-unsubscribe state
 	"jobs":  {"transient_attempts": true}, // provider-outage retry count
+	// Source groups are derived; the server computes them after the import.
+	"story_clusters":         {"independent_source_count": true},
+	"story_cluster_articles": {"source_group_id": true, "source_group_reason": true},
 }
 
 // sqliteUserTables lists the real user tables in the canonical SQLite schema,
