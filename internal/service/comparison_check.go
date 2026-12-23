@@ -103,20 +103,28 @@ func checkComparison(output comparisonOutput, inputs []comparisonInput) model.Co
 	})
 }
 
-// failedChecks reports whether the model made statements in some section and
-// none of them passed the checks. Single-source claims count only when the
-// reader wants them, and entries without text state nothing.
+// failedChecks reports whether any statement the model made failed the checks.
+// Single-source claims count only when the reader wants them. Entries without
+// text state nothing, and those over a section's limit did not fail.
 func failedChecks(output comparisonOutput, checked model.ComparisonResult, singleSource bool) bool {
-	states := func(statements []comparisonOutputStatement) bool {
-		return slices.ContainsFunc(statements, func(s comparisonOutputStatement) bool {
-			return strings.TrimSpace(s.Text) != ""
-		})
+	stated := func(statements []comparisonOutputStatement) int {
+		count := 0
+		for _, statement := range statements {
+			if strings.TrimSpace(statement.Text) != "" {
+				count++
+			}
+		}
+		return count
 	}
-	return len(checked.Shared) == 0 && states(output.Shared) ||
-		singleSource && len(checked.SingleSource) == 0 && states(output.SingleSource) ||
-		len(checked.Conflicts) == 0 && slices.ContainsFunc(output.Conflicts, func(c comparisonOutputConflict) bool {
-			return states(c.Positions)
-		})
+	conflicts := 0
+	for _, conflict := range output.Conflicts {
+		if stated(conflict.Positions) > 0 {
+			conflicts++
+		}
+	}
+	return len(checked.Shared) < min(stated(output.Shared), comparisonMaxShared) ||
+		singleSource && len(checked.SingleSource) < min(stated(output.SingleSource), comparisonMaxSingle) ||
+		len(checked.Conflicts) < min(conflicts, comparisonMaxConflicts)
 }
 
 // supportedComparison applies the support rules: a shared statement needs two

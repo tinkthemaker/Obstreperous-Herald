@@ -334,6 +334,10 @@ func TestGenerateComparisonUnverified(t *testing.T) {
 			s.decider.yes = []string{"Source 2"}
 			s.llm.reply = reply([]string{invented(s)}, verified(s), nil)
 		},
+		"other claim of the same kind found elsewhere": func(s *comparisonStory) {
+			s.decider.yes = []string{"Source 2"}
+			s.llm.reply = reply(nil, append(verified(s), invented(s)), nil)
+		},
 		"other claim could not be checked": func(s *comparisonStory) {
 			s.decider.err = errors.New("input rejected")
 			s.llm.reply = reply([]string{invented(s)}, verified(s), nil)
