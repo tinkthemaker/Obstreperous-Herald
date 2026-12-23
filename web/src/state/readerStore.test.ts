@@ -727,6 +727,40 @@ describe('useReaderStore', () => {
     }
   })
 
+  it('does not save a comparison that arrives while signing out', async () => {
+    const memory = createMemoryOfflineStore()
+    let reply: (response: Response) => void = () => {}
+    const offlineStore = {
+      ...memory,
+      async clearAll() {
+        await memory.clearAll()
+        // The reply lands after the wipe but before sign-out has finished.
+        reply(jsonResponse({ cluster_id: 100, status: 'none', groups: [] }))
+        await new Promise((resolve) => setTimeout(resolve, 0))
+      },
+    }
+    installFetch(
+      readerRoutes({
+        'POST /api/auth/logout': () => jsonResponse({}),
+        'GET /api/clusters/100/comparison': () =>
+          new Promise<Response>((resolve) => {
+            reply = resolve
+          }),
+      }),
+    )
+    const { result, unmount } = renderHook(() => useReaderStore(offlineStore))
+    await waitFor(() => expect(result.current.authLoading).toBe(false))
+    act(() => void result.current.loadComparison(100))
+    await waitFor(() => expect(result.current.loadingComparisonIds[100]).toBe(true))
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await result.current.logout()
+    })
+    expect(await memory.loadComparison(100)).toBeNull()
+    expect(result.current.comparisonsById).toEqual({})
+    unmount()
+  })
+
   it('TestMarkAllReadUndo', async () => {
     const fetchMock = installFetch(
       readerRoutes({

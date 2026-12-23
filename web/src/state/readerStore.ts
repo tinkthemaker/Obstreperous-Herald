@@ -326,6 +326,8 @@ export function useReaderStore(
     sessionGenRef.current += 1
     refreshGenRef.current += 1
     prevPendingRef.current = 0
+    // Before the wipe, so a late reply cannot be saved again after it.
+    resetComparisons()
     try {
       await syncClient.clearLocalData()
     } catch {
@@ -338,7 +340,6 @@ export function useReaderStore(
       setArticles({})
       setSidebar(null)
       resetEditionState()
-      resetComparisons()
     }
   }, [resetComparisons, resetEditionState, syncClient])
 

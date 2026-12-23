@@ -768,7 +768,7 @@ export function StoryCard({
             aria-label={
               item.kind === 'cluster' ? 'Cluster actions' : 'Article actions'
             }
-            className={`edition-action-strip ${compactCards ? 'mt-2' : 'mt-2.5 sm:mt-3.5'} flex flex-nowrap items-center`}
+            className={`edition-action-strip ${comparable ? 'edition-action-strip-full ' : ''}${compactCards ? 'mt-2' : 'mt-2.5 sm:mt-3.5'} flex flex-nowrap items-center`}
           >
             <button
               type="button"
@@ -858,6 +858,10 @@ export function StoryCard({
                 aria-expanded={compareOpen}
                 aria-controls={comparePanelId}
                 onClick={() => compare.onToggle(item.id)}
+              // Enter is also a reader shortcut, which would fold the sources.
+              onKeyDown={(event) => {
+                if (event.key === 'Enter') event.stopPropagation()
+              }}
                 className={`${actionButtonClass} ${
                   compareOpen ? 'edition-action-btn-active-blue' : ''
                 }`}

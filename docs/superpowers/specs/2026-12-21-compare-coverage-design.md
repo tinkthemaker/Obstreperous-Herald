@@ -33,7 +33,8 @@ Made while building phase 2:
 - **Order (section 4.1):** earliest report first.
 - **Several articles from one feed (section 4.7):** `same_feed_ids` lists them, because they are neither copies nor link posts.
 - **One group that is not all copies (section 4.1):** when link posts or further articles from the same feed are included, the panel says every other source repeats or links to one report, not that all carry the same text.
-- **Partial text (section 4.3):** a group is partial when no article in it other than a link post has extracted page text or at least 1,000 characters of feed text.
+- **Partial text (section 4.3):** a group is partial when no article in it other than a link post has enough feed text to read on its own or its own page's text. For a post with links, Edition fetches the page it links to, so that text does not count.
+- **Social feeds (section 4.7):** unrelated links from one social feed are listed together, because they count as one source.
 - **Action row (section 6):** labels follow the card's width instead of the window's, because the row already overflowed at 768px with the sidebar open.
 - **Response fields (section 4.7):** `GET` returns only what phase 2 can fill in. Phase 3 adds the fields that describe a stored comparison.
 

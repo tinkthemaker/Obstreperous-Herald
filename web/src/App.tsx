@@ -638,6 +638,17 @@ function Reader({
     setOpenComparisons((current) => toggleInSet(current, clusterId))
   }
 
+  const { isOffline, loadComparison } = store
+  const openComparisonsRef = useRef(openComparisons)
+  useEffect(() => {
+    openComparisonsRef.current = openComparisons
+  })
+  // Panels opened offline fill in once the connection is back.
+  useEffect(() => {
+    if (isOffline) return
+    for (const clusterId of openComparisonsRef.current) void loadComparison(clusterId)
+  }, [isOffline, loadComparison])
+
   function toggleCompareFocused(): void {
     const item = items[focus.itemIndex]
     if (!item || !canCompare(item)) return
@@ -665,7 +676,8 @@ function Reader({
     window.setTimeout(() => {
       revealFocus(target)
       document
-        .querySelector<HTMLElement>(`[data-focus-key="${focusKey(target)}"] button`)
+        // The row, not its button: Enter on the button would toggle it twice.
+        .querySelector<HTMLElement>(`[data-focus-key="${focusKey(target)}"]`)
         ?.focus({ preventScroll: true })
     }, 0)
   }

@@ -4,16 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"unicode/utf8"
+	"slices"
 
 	"github.com/obra/edition/internal/clustering"
 	"github.com/obra/edition/internal/db"
+	"github.com/obra/edition/internal/feeds"
 	"github.com/obra/edition/internal/model"
 )
-
-// comparisonFullTextRunes is how long a feed's own text must be to count as
-// the article rather than a summary when the page itself could not be read.
-const comparisonFullTextRunes = 1000
 
 // ComparisonService describes how a story's sources relate to each other. It
 // has no AI client, so opening a comparison can never cost anything.
@@ -28,6 +25,7 @@ func NewComparisonService(d *db.DB) *ComparisonService {
 
 type comparisonMember struct {
 	articleID int64
+	feedID    int64
 	groupID   *int64
 	reason    string
 	fullText  bool
@@ -103,6 +101,10 @@ func (s *ComparisonService) GetClusterComparison(ctx context.Context, clusterID 
 		}
 	}
 
+	if allGrouped {
+		comparison.Groups = mergeSharedFeedGroups(comparison.Groups, members)
+	}
+
 	if !allGrouped {
 		// The stored count describes an earlier set of articles or text.
 		comparison.IndependentSourceCount = nil
@@ -112,15 +114,56 @@ func (s *ComparisonService) GetClusterComparison(ctx context.Context, clusterID 
 	return comparison, nil
 }
 
+// mergeSharedFeedGroups joins groups whose articles all come from the same
+// feed. Grouping keeps unrelated links from one social feed apart but counts
+// them as one source, and the list has to agree with that count.
+func mergeSharedFeedGroups(groups []model.ComparisonGroup, members []comparisonMember) []model.ComparisonGroup {
+	feedOf := make(map[int64]int64, len(members))
+	for _, member := range members {
+		feedOf[member.articleID] = member.feedID
+	}
+	merged := make([]model.ComparisonGroup, 0, len(groups))
+	byFeed := make(map[int64]int, len(groups))
+	for _, group := range groups {
+		feedID := feedOf[group.ArticleID]
+		related := slices.Concat(group.ReprintIDs, group.SameFeedIDs, group.LinkPostIDs)
+		if slices.ContainsFunc(related, func(id int64) bool { return feedOf[id] != feedID }) {
+			merged = append(merged, group)
+			continue
+		}
+		index, seen := byFeed[feedID]
+		if !seen {
+			byFeed[feedID] = len(merged)
+			merged = append(merged, group)
+			continue
+		}
+		first := &merged[index]
+		first.SameFeedIDs = append(append(first.SameFeedIDs, group.ArticleID), related...)
+		if group.Text == model.ComparisonTextFull {
+			first.Text = model.ComparisonTextFull
+		}
+	}
+	return merged
+}
+
+// comparisonMembers lists a cluster's articles, earliest first. An article
+// has full text when its feed sent enough to read on its own or Edition
+// fetched its page. For a post with links Edition fetches the page it links
+// to instead, unless the post was saved by URL.
 func (s *ComparisonService) comparisonMembers(ctx context.Context, clusterID int64) ([]comparisonMember, error) {
 	rows, err := s.db.Query(ctx, `
-		SELECT a.id, sca.source_group_id, COALESCE(sca.source_group_reason, ''),
-			trim(COALESCE(a.extracted_text, '')) != '',
-			substr(trim(COALESCE(a.content_text, '')), 1, ?)
+		SELECT a.id, a.feed_id, sca.source_group_id, COALESCE(sca.source_group_reason, ''),
+			trim(COALESCE(a.extracted_text, '')) != '' AND (
+				NOT EXISTS (SELECT 1 FROM json_each(a.linked_urls) WHERE value != '')
+				OR f.kind = 'manual'
+				OR (json_valid(COALESCE(a.source_meta, '')) AND json_extract(a.source_meta, '$.saved_via') IS NOT NULL)
+			),
+			COALESCE(a.content_text, '')
 		FROM story_cluster_articles sca
 		JOIN articles a ON a.id = sca.article_id
+		JOIN feeds f ON f.id = a.feed_id
 		WHERE sca.cluster_id = ?
-		ORDER BY a.published_at, a.id`, comparisonFullTextRunes, clusterID)
+		ORDER BY a.published_at, a.id`, clusterID)
 	if err != nil {
 		return nil, fmt.Errorf("load comparison sources of cluster %d: %w", clusterID, err)
 	}
@@ -129,11 +172,11 @@ func (s *ComparisonService) comparisonMembers(ctx context.Context, clusterID int
 	for rows.Next() {
 		var member comparisonMember
 		var feedText string
-		if err := rows.Scan(&member.articleID, &member.groupID, &member.reason,
+		if err := rows.Scan(&member.articleID, &member.feedID, &member.groupID, &member.reason,
 			&member.fullText, &feedText); err != nil {
 			return nil, fmt.Errorf("scan comparison source of cluster %d: %w", clusterID, err)
 		}
-		member.fullText = member.fullText || utf8.RuneCountInString(feedText) >= comparisonFullTextRunes
+		member.fullText = member.fullText || !feeds.ShouldHydrateText(feedText)
 		members = append(members, member)
 	}
 	if err := rows.Err(); err != nil {

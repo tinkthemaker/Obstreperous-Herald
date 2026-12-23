@@ -49,7 +49,34 @@ function groupIdsFromArticles(articles: Article[]): GroupIds[] | null {
     else if (article.source_group_reason === 'same_feed') group.same_feed_ids.push(article.id)
     else group.reprint_ids.push(article.id)
   }
-  return [...byGroup.values()]
+  return mergeSharedFeedGroups([...byGroup.values()], articles)
+}
+
+/**
+ * Joins groups whose articles all come from the same feed. Grouping keeps
+ * unrelated links from one social feed apart but counts them as one source,
+ * and the list has to agree with that count.
+ */
+function mergeSharedFeedGroups(groups: GroupIds[], articles: Article[]): GroupIds[] {
+  const feedOf = new Map(articles.map((article) => [article.id, article.feed_id]))
+  const byFeed = new Map<number, GroupIds>()
+  const merged: GroupIds[] = []
+  for (const group of groups) {
+    const feedId = feedOf.get(group.article_id)
+    const related = [...group.reprint_ids, ...group.same_feed_ids, ...group.link_post_ids]
+    if (feedId === undefined || related.some((id) => feedOf.get(id) !== feedId)) {
+      merged.push(group)
+      continue
+    }
+    const first = byFeed.get(feedId)
+    if (first) {
+      first.same_feed_ids.push(group.article_id, ...related)
+    } else {
+      byFeed.set(feedId, group)
+      merged.push(group)
+    }
+  }
+  return merged
 }
 
 function coversSameArticles(groups: GroupIds[], articles: Article[]): boolean {

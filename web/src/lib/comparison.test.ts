@@ -5,6 +5,7 @@ import { canCompare, headlineGroups, textBasisNote } from './comparison'
 function article(id: number, feed: string, hour: number, group?: number | null, reason?: string): Article {
   return {
     id,
+    feed_id: [...feed].reduce((sum, char) => sum * 31 + char.charCodeAt(0), 7),
     feed_title: feed,
     title: `${feed} story`,
     published_at: `2026-12-22T${String(hour).padStart(2, '0')}:00:00Z`,
@@ -81,6 +82,22 @@ describe('headlineGroups', () => {
     const grown = story([...item.articles, article(3, 'C', 7)])
     expect(shape(grown, comparison).groups.map((group) => group.id)).toEqual([1, 2, 3])
     expect(shape(grown, comparison).independentSources).toBeNull()
+  })
+
+  it('lists unrelated links from one shared feed as the one source they count as', () => {
+    const item = story(
+      [
+        article(1, 'Links', 5, 1),
+        article(2, 'Reuters', 6, 2),
+        article(3, 'Links', 7, 3),
+        article(4, 'Links', 8, 2, 'reprint'),
+      ],
+      2,
+    )
+    expect(shape(item).groups).toEqual([
+      { id: 1, sameText: [], sameFeed: [3], linkPosts: [] },
+      { id: 2, sameText: [4], sameFeed: [], linkPosts: [] },
+    ])
   })
 
   it('keeps a group whose original is no longer in the story', () => {

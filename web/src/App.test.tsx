@@ -1048,14 +1048,61 @@ describe('App', () => {
     await waitFor(() => expect(focusedKey()).toBe('sub-1-1'))
     const row = document.querySelector('[data-focus-key="sub-1-1"]') as HTMLElement
     const rowButton = within(row).getAllByRole('button')[0]
-    await waitFor(() => expect(rowButton).toHaveFocus())
+    await waitFor(() => expect(row).toHaveFocus())
     expect(rowButton).toHaveAttribute('aria-expanded', 'true')
 
     // Selecting it again keeps it open, and c works from the source too.
     fireEvent.click(within(panel).getByRole('button', { name: /Member Beta Title/ }))
     expect(rowButton).toHaveAttribute('aria-expanded', 'true')
+    // Enter from where focus landed collapses it.
+    fireEvent.keyDown(row, { key: 'Enter' })
+    expect(rowButton).toHaveAttribute('aria-expanded', 'false')
     fireEvent.keyDown(document, { key: 'c' })
     expect(screen.queryByRole('region', { name: 'Compare coverage' })).toBeNull()
+  })
+
+  it('Enter on Compare leaves the source list alone', async () => {
+    await renderLoadedApp()
+    fireEvent.click(screen.getByText('Cluster Fixture Headline'))
+    await waitFor(() => expect(focusedKey()).toBe('item-1'))
+    fireEvent.keyDown(screen.getByRole('button', { name: 'Compare' }), { key: 'Enter' })
+    expect(document.querySelector('[data-focus-key="sub-1-1"]')).not.toBeNull()
+  })
+
+  it('fills in a comparison opened offline once the connection is back', async () => {
+    let calls = 0
+    await renderLoadedApp(
+      readerRoutes({
+        'GET /api/clusters/100/comparison': () => {
+          calls += 1
+          return jsonResponse({
+            cluster_id: 100,
+            status: 'none',
+            groups: [
+              { article_id: 2, text: 'full' },
+              { article_id: 3, text: 'partial' },
+            ],
+          })
+        },
+      }),
+    )
+    const online = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false)
+    fireEvent(window, new Event('offline'))
+    fireEvent.click(screen.getByRole('button', { name: 'Compare' }))
+    const panel = screen.getByRole('region', { name: 'Compare coverage' })
+    await waitFor(() =>
+      expect(within(panel).getByRole('status')).toHaveTextContent("You're offline."),
+    )
+    expect(calls).toBe(0)
+
+    online.mockReturnValue(true)
+    fireEvent(window, new Event('online'))
+    await waitFor(() =>
+      expect(within(panel).getByRole('status')).toHaveTextContent(
+        'The Verge provided only a summary.',
+      ),
+    )
+    online.mockRestore()
   })
 
   it('TestMMarksClusterReadAndUpdatesSidebar', async () => {
