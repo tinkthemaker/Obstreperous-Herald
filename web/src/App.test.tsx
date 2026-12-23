@@ -1061,6 +1061,56 @@ describe('App', () => {
     expect(screen.queryByRole('region', { name: 'Compare coverage' })).toBeNull()
   })
 
+  it('reloads an open comparison when the story gains a source', async () => {
+    let calls = 0
+    let grown = false
+    await renderLoadedApp(
+      readerRoutes({
+        'GET /api/stream': () =>
+          jsonResponse({
+            ...streamPageFixture,
+            items: [
+              standaloneItem,
+              grown
+                ? {
+                    ...clusterItem,
+                    distinct_feed_count: 3,
+                    article_count: 3,
+                    articles: [memberAlpha, memberBeta, { ...memberBeta, id: 33, feed_id: 9 }],
+                  }
+                : clusterItem,
+            ],
+          }),
+        'GET /api/clusters/100/comparison': () => {
+          calls += 1
+          return jsonResponse({ cluster_id: 100, status: 'none', groups: [] })
+        },
+        'DELETE /api/feeds/1': () => {
+          grown = true
+          return jsonResponse({})
+        },
+      }),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Compare' }))
+    const panel = screen.getByRole('region', { name: 'Compare coverage' })
+    await waitFor(() => expect(calls).toBe(1))
+    expect(within(panel).getAllByRole('listitem')).toHaveLength(2)
+
+    // Unsubscribing refreshes the stream in place, so the panel stays open.
+    fireEvent.click(
+      within(screen.getByTestId('sidebar')).getByRole('button', { name: 'Settings' }),
+    )
+    const dialog = await screen.findByRole('dialog', { name: 'Settings' })
+    fireEvent.click(within(dialog).getByRole('tab', { name: 'Feeds' }))
+    const feedRow = within(dialog).getByTestId('manage-feed-1')
+    fireEvent.click(within(feedRow).getByRole('button', { name: 'Unsubscribe Techmeme' }))
+    fireEvent.click(
+      within(feedRow).getByRole('button', { name: 'Confirm unsubscribe Techmeme' }),
+    )
+    await waitFor(() => expect(within(panel).getAllByRole('listitem')).toHaveLength(3))
+    await waitFor(() => expect(calls).toBe(2))
+  })
+
   it('Enter on Compare leaves the source list alone', async () => {
     await renderLoadedApp()
     fireEvent.click(screen.getByText('Cluster Fixture Headline'))

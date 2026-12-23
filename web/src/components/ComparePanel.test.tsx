@@ -7,6 +7,7 @@ import { ComparePanel, type ComparePanelProps } from './ComparePanel'
 function article(id: number, feed: string, group: number, reason?: string): Article {
   return {
     id,
+    feed_id: id,
     feed_title: feed,
     title: `Headline ${id}`,
     published_at: `2026-12-22T0${id}:00:00Z`,
@@ -104,6 +105,38 @@ describe('ComparePanel', () => {
     })
     expect(screen.queryByText(/carry the same text/)).toBeNull()
     expect(screen.getByRole('listitem')).toHaveTextContent('Links to it:Link Blog')
+  })
+
+  it('does not claim copies when some sources are missing from this device', () => {
+    renderPanel({
+      item: { ...item, independent_source_count: 3, articles: [article(1, 'Reuters', 1)] },
+    })
+    expect(screen.queryByText(/carry the same text|repeats or links/)).toBeNull()
+    expect(screen.getByText('3 independent sources')).toBeInTheDocument()
+  })
+
+  it('credits links from one social feed to the sites they point to', () => {
+    const link = (id: number, site: string) => ({ ...article(id, site, id), feed_id: 50 })
+    renderPanel({
+      item: {
+        ...item,
+        articles: [
+          link(1, 'nytimes.com'),
+          link(2, 'washingtonpost.com'),
+          link(4, 'nytimes.com'),
+          article(3, 'Reuters', 3),
+        ],
+      },
+    })
+    const row = screen.getAllByRole('listitem')[0]
+    expect(row).toHaveTextContent('More from nytimes.com:Headline 4')
+    expect(row).toHaveTextContent('From the same feed:washingtonpost.com: Headline 2')
+  })
+
+  it('does not show an error while the reader is offline', () => {
+    renderPanel({ offline: true, error: 'Failed' })
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByRole('status')).toHaveTextContent("You're offline.")
   })
 
   it('keeps the headlines and offers a retry after an error', () => {

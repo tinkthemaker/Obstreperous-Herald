@@ -95,6 +95,7 @@ func TestClusterComparisonIgnoresLinkedPageText(t *testing.T) {
 		return id
 	}
 	summary, saved, bookmark := seed("Summary", 3), seed("Saved", 2), seed("Bookmark", 1)
+	// Saving a feed post by URL does not replace text fetched from its link.
 	execSeed(t, d, `UPDATE articles SET source_meta = '{"saved_via":"web"}' WHERE id = ?`, saved)
 	execSeed(t, d, `UPDATE feeds SET kind = 'manual' WHERE title = 'Bookmark'`)
 	cluster := seedCluster(t, d, "Release", now, summary, saved, bookmark)
@@ -106,7 +107,7 @@ func TestClusterComparisonIgnoresLinkedPageText(t *testing.T) {
 	for _, group := range getComparison(t, d, cluster).Groups {
 		texts[group.ArticleID] = group.Text
 	}
-	want := map[int64]string{summary: "partial", saved: "full", bookmark: "full"}
+	want := map[int64]string{summary: "partial", saved: "partial", bookmark: "full"}
 	if !reflect.DeepEqual(texts, want) {
 		t.Fatalf("texts = %v, want %v", texts, want)
 	}

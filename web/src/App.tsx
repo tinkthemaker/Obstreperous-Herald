@@ -634,20 +634,26 @@ function Reader({
   }
 
   function toggleComparison(clusterId: number): void {
-    if (!openComparisons.has(clusterId)) void store.loadComparison(clusterId)
     setOpenComparisons((current) => toggleInSet(current, clusterId))
   }
 
   const { isOffline, loadComparison } = store
-  const openComparisonsRef = useRef(openComparisons)
+  const comparedRef = useRef(new Map<number, string>())
+  // Loads a comparison when its panel opens, and again when the story's
+  // sources change or the connection comes back while it is open.
   useEffect(() => {
-    openComparisonsRef.current = openComparisons
-  })
-  // Panels opened offline fill in once the connection is back.
-  useEffect(() => {
-    if (isOffline) return
-    for (const clusterId of openComparisonsRef.current) void loadComparison(clusterId)
-  }, [isOffline, loadComparison])
+    const compared = new Map<number, string>()
+    for (const item of items) {
+      if (!openComparisons.has(item.id) || !canCompare(item)) continue
+      const sources = item.articles.map(
+        (article) => `${article.id}/${article.source_group_id ?? ''}`,
+      )
+      const state = `${isOffline}:${sources.join()}`
+      compared.set(item.id, state)
+      if (comparedRef.current.get(item.id) !== state) void loadComparison(item.id)
+    }
+    comparedRef.current = compared
+  }, [items, openComparisons, isOffline, loadComparison])
 
   function toggleCompareFocused(): void {
     const item = items[focus.itemIndex]

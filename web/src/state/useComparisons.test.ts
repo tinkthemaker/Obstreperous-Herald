@@ -58,6 +58,37 @@ describe('useComparisons', () => {
     expect(result.current.comparisonErrorsById).toEqual({})
   })
 
+  it('keeps showing the saved copy when a refresh fails', async () => {
+    const store = createMemoryOfflineStore()
+    await store.saveComparison(comparison(7, 2))
+    vi.spyOn(apiClient, 'getClusterComparison').mockRejectedValue(new TypeError('Failed to fetch'))
+    const { result } = renderHook(() => useComparisons(store))
+    await act(() => result.current.loadComparison(7))
+    expect(result.current.comparisonsById[7]).toEqual(comparison(7, 2))
+    expect(result.current.comparisonErrorsById).toEqual({})
+  })
+
+  it('asks again when the story changed during a request', async () => {
+    const replies: Array<(value: ClusterComparison) => void> = []
+    const get = vi
+      .spyOn(apiClient, 'getClusterComparison')
+      .mockImplementation(() => new Promise((resolve) => replies.push(resolve)))
+    const { result } = renderHook(() => useComparisons(createMemoryOfflineStore()))
+    let first: Promise<void> = Promise.resolve()
+    await act(async () => {
+      first = result.current.loadComparison(7)
+      await Promise.resolve()
+      await Promise.resolve()
+      await result.current.loadComparison(7)
+      replies[0](comparison(7, 2))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      replies[1](comparison(7, 3))
+      await first
+    })
+    expect(get).toHaveBeenCalledTimes(2)
+    expect(result.current.comparisonsById[7]?.independent_source_count).toBe(3)
+  })
+
   it('drops a reply that arrives after signing out', async () => {
     let reply: (value: ClusterComparison) => void = () => {}
     vi.spyOn(apiClient, 'getClusterComparison').mockReturnValue(

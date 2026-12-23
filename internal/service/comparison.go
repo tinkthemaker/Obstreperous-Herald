@@ -148,15 +148,15 @@ func mergeSharedFeedGroups(groups []model.ComparisonGroup, members []comparisonM
 
 // comparisonMembers lists a cluster's articles, earliest first. An article
 // has full text when its feed sent enough to read on its own or Edition
-// fetched its page. For a post with links Edition fetches the page it links
-// to instead, unless the post was saved by URL.
+// fetched its page. For a feed post with links Edition usually fetched the
+// page it links to instead, so that text does not count. Saved pages always
+// hold their own text.
 func (s *ComparisonService) comparisonMembers(ctx context.Context, clusterID int64) ([]comparisonMember, error) {
 	rows, err := s.db.Query(ctx, `
 		SELECT a.id, a.feed_id, sca.source_group_id, COALESCE(sca.source_group_reason, ''),
 			trim(COALESCE(a.extracted_text, '')) != '' AND (
 				NOT EXISTS (SELECT 1 FROM json_each(a.linked_urls) WHERE value != '')
 				OR f.kind = 'manual'
-				OR (json_valid(COALESCE(a.source_meta, '')) AND json_extract(a.source_meta, '$.saved_via') IS NOT NULL)
 			),
 			COALESCE(a.content_text, '')
 		FROM story_cluster_articles sca

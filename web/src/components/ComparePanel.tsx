@@ -2,7 +2,7 @@ import { useId, useLayoutEffect, useRef } from 'react'
 import type { JSX, RefObject } from 'react'
 import type { Article, ClusterComparison, StreamItem } from '../api/types'
 import { headlineGroups, sourceName, textBasisNote } from '../lib/comparison'
-import type { HeadlineGroup } from '../lib/comparison'
+import type { HeadlineGroup, HeadlineGroups } from '../lib/comparison'
 import { formatAge } from '../lib/format'
 import { RetryRow } from './PreviousCoveragePanel'
 
@@ -70,6 +70,9 @@ function HeadlineRow({
   onShowSource: (articleId: number) => void
 }): JSX.Element {
   const { article } = group
+  // A social feed's links each carry the name of the site they point to.
+  const isSameSource = (related: Article): boolean =>
+    sourceName(related) === sourceName(article)
   return (
     <li className="min-w-0 py-1.5">
       <button
@@ -97,8 +100,14 @@ function HeadlineRow({
       />
       <RelatedArticles
         label={`More from ${sourceName(article)}`}
-        articles={group.sameFeed}
+        articles={group.sameFeed.filter(isSameSource)}
         describe={(related) => related.title}
+        onShowSource={onShowSource}
+      />
+      <RelatedArticles
+        label="From the same feed"
+        articles={group.sameFeed.filter((related) => !isSameSource(related))}
+        describe={(related) => `${sourceName(related)}: ${related.title}`}
         onShowSource={onShowSource}
       />
       <RelatedArticles
@@ -111,9 +120,18 @@ function HeadlineRow({
   )
 }
 
-/** Explains a story whose sources all lead back to one report. */
-function singleReportNote(group: HeadlineGroup, sources: number): string {
-  return group.linkPosts.length === 0 && group.sameFeed.length === 0
+/**
+ * Explains a story whose sources all lead back to one report. An offline copy
+ * can lack some of a story's articles, and then this cannot be said.
+ */
+function singleReportNote(item: StreamItem, groups: HeadlineGroups): string | null {
+  const sources = item.distinct_feed_count
+  const present = new Set(item.articles.map((article) => article.feed_id)).size
+  if (groups.independentSources !== 1 || groups.groups.length !== 1 || present < sources) {
+    return null
+  }
+  const [{ linkPosts, sameFeed }] = groups.groups
+  return linkPosts.length === 0 && sameFeed.length === 0
     ? `All ${sources} sources carry the same text.`
     : 'Every other source repeats or links to one report.'
 }
@@ -130,7 +148,9 @@ export function ComparePanel({
 }: ComparePanelProps): JSX.Element {
   const headingId = useId()
   const panelRef = useRef<HTMLElement>(null)
-  const { groups, independentSources } = headlineGroups(item, comparison)
+  const headlines = headlineGroups(item, comparison)
+  const { groups, independentSources } = headlines
+  const singleReport = singleReportNote(item, headlines)
 
   // Runs before the panel leaves the page, while focus can still be inside it.
   useLayoutEffect(() => {
@@ -170,10 +190,8 @@ export function ComparePanel({
             : `${independentSources} independent ${independentSources === 1 ? 'source' : 'sources'}`}
         </p>
       </div>
-      {independentSources !== null && groups.length === 1 ? (
-        <p className="mt-2 text-[13px] text-prose">
-          {singleReportNote(groups[0], item.distinct_feed_count)}
-        </p>
+      {singleReport ? (
+        <p className="mt-2 text-[13px] text-prose">{singleReport}</p>
       ) : null}
       <h4 className="mt-3 text-[12px] font-semibold uppercase tracking-[0.08em] text-subtle">
         Headlines
@@ -190,7 +208,7 @@ export function ComparePanel({
       <p role="status" className="mt-2 text-[12px] text-subtle empty:hidden">
         {status}
       </p>
-      {error ? <RetryRow error={error} onRetry={onRetry} /> : null}
+      {error && !offline ? <RetryRow error={error} onRetry={onRetry} /> : null}
     </section>
   )
 }
