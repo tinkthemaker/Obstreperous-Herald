@@ -1,6 +1,7 @@
 package clustering
 
 import (
+	"html"
 	"regexp"
 	"slices"
 	"strings"
@@ -62,6 +63,9 @@ type sourceArticle struct {
 	// sharedFeed marks a feed that collects links to many outlets, such as
 	// the social link feeds, so sharing it says nothing about the source.
 	sharedFeed bool
+	// saved marks an article whose linkedURLs may list every link on its
+	// page. Saving a feed article used to store those over the feed's own.
+	saved bool
 	// version changes whenever the stored article does.
 	version string
 }
@@ -219,11 +223,27 @@ func groupSources(articles []sourceArticle) sourceGrouping {
 		groupOf[i] = find(at)
 	}
 
-	representatives := make(map[int]struct{}, n)
+	// Groups with no article outside one shared feed count as one source, the
+	// same as the story's plain source count, so the two can be compared.
+	type countedSource struct {
+		representative int
+		sharedFeedID   int64
+	}
+	onlyShared := make(map[int]bool, n)
+	for i := range articles {
+		if shared, seen := onlyShared[groupOf[i]]; !seen || shared {
+			onlyShared[groupOf[i]] = articles[i].sharedFeed && articles[i].feedID == articles[groupOf[i]].feedID
+		}
+	}
+	sources := make(map[countedSource]struct{}, n)
 	result.assignments = make([]sourceAssignment, n)
 	for i := range articles {
 		representative := groupOf[i]
-		representatives[representative] = struct{}{}
+		if onlyShared[representative] {
+			sources[countedSource{representative: -1, sharedFeedID: articles[representative].feedID}] = struct{}{}
+		} else {
+			sources[countedSource{representative: representative}] = struct{}{}
+		}
 		assignment := sourceAssignment{articleID: articles[i].id, groupID: articles[representative].id}
 		switch {
 		case i == representative:
@@ -238,7 +258,7 @@ func groupSources(articles []sourceArticle) sourceGrouping {
 		}
 		result.assignments[i] = assignment
 	}
-	result.independent = len(representatives)
+	result.independent = len(sources)
 	return result
 }
 
@@ -257,11 +277,15 @@ func sourceSetSize(parent []int, find func(int) int, root int) int {
 // itself is counted: for a short post, Edition's extracted text comes from the
 // page it links to.
 func sourceLinkTarget(articles []sourceArticle, texts []sourceText, i, maxWords int) int {
-	if texts[i].postWords >= maxWords || len(articles[i].linkedURLs) == 0 {
+	linkedURLs := articles[i].linkedURLs
+	if articles[i].saved {
+		linkedURLs = feeds.ExtractLinkedURLs(articles[i].url, articles[i].contentHTML)
+	}
+	if texts[i].postWords >= maxWords || len(linkedURLs) == 0 {
 		return -1
 	}
-	links := make(map[string]struct{}, len(articles[i].linkedURLs))
-	for _, raw := range articles[i].linkedURLs {
+	links := make(map[string]struct{}, len(linkedURLs))
+	for _, raw := range linkedURLs {
 		if link := storySpecificURL(raw); link != "" {
 			links[link] = struct{}{}
 			links[feeds.CanonicalizeURL(link)] = struct{}{}
@@ -374,7 +398,7 @@ func sharedShingles(a, b map[uint64]struct{}) int {
 // prepareSourceText strips quotations and splits the rest into words, choosing
 // between feed content and extracted text the way storyBestBody does.
 func prepareSourceText(article sourceArticle) sourceText {
-	post := sourceWords(feeds.PlainTextWithoutQuotes(article.contentHTML))
+	post := sourceWords(feeds.PlainTextWithoutQuotes(sourceFeedHTML(article)))
 	own := sourceWords(feeds.PlainTextWithoutQuotes(sourceBodyHTML(article)))
 	return sourceText{
 		ownWords:  len(own),
@@ -385,6 +409,15 @@ func prepareSourceText(article sourceArticle) sourceText {
 	}
 }
 
+// sourceFeedHTML is the content the feed sent. Articles found through social
+// links have only plain text.
+func sourceFeedHTML(article sourceArticle) string {
+	if article.contentHTML == "" {
+		return html.EscapeString(article.contentText)
+	}
+	return article.contentHTML
+}
+
 // sourceBodyHTML is the feed content, followed by the extracted page when the
 // feed content is short. A post with links is judged on its feed content
 // alone: Edition fetches the page it links to, so two outlets citing the same
@@ -392,9 +425,9 @@ func prepareSourceText(article sourceArticle) sourceText {
 func sourceBodyHTML(article sourceArticle) string {
 	if len(article.linkedURLs) > 0 ||
 		utf8.RuneCountInString(strings.TrimSpace(article.contentText)) >= storyShortBodyRunes {
-		return article.contentHTML
+		return sourceFeedHTML(article)
 	}
-	return article.contentHTML + "\n" + article.extractedHTML
+	return sourceFeedHTML(article) + "\n" + article.extractedHTML
 }
 
 // sourceWords lowercases text and splits it on everything but letters and

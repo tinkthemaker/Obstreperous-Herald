@@ -72,7 +72,7 @@ Every article in a cluster belongs to one **source group**. Two articles in the 
 
 Matches under rules 1 and 3 are transitive: if A matches B and B matches C, all three are one group. The earliest article represents the group, with ties broken by the lowest article ID. Rules 2 and 4 are limited, because a linkblog that covers two outlets' separate reports would otherwise make them look like one source:
 
-- A feed joins two groups only when it published the representative of both. Social link feeds never join groups, because each collects links to many outlets.
+- A feed joins two groups only when it published the representative of both. Social link feeds never join groups, because each collects links to many outlets. Groups found only through one social feed add one to the independent count, matching how `distinct_feed_count` treats that feed.
 - A link post joins the group of the earliest article it links to and connects it to nothing else. It never represents a group it joined this way.
 
 Rules 1 and 4 ignore home pages and other addresses that are not a specific story.

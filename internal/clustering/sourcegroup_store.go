@@ -250,6 +250,7 @@ func loadSourceArticles(ctx context.Context, d *db.DB, clusterID int64) ([]sourc
 			COALESCE(a.canonical_url, ''), a.linked_urls,
 			COALESCE(a.content_html, ''), COALESCE(a.content_text, ''),
 			COALESCE(a.extracted_html, ''), a.published_at, f.kind = 'social', a.state_updated_at,
+			a.is_saved OR (json_valid(COALESCE(a.source_meta, '')) AND json_extract(a.source_meta, '$.saved_via') IS NOT NULL),
 			COALESCE(sca.source_group_id, 0), COALESCE(sca.source_group_reason, '')
 		FROM story_cluster_articles sca
 		JOIN articles a ON a.id = sca.article_id
@@ -268,7 +269,7 @@ func loadSourceArticles(ctx context.Context, d *db.DB, clusterID int64) ([]sourc
 		if err := rows.Scan(&article.id, &article.feedID, &article.feedTitle, &article.title,
 			&article.author, &article.url, &article.canonicalURL, db.ScanStringSlice(&article.linkedURLs),
 			&article.contentHTML, &article.contentText, &article.extractedHTML,
-			db.ScanTime(&article.publishedAt), &article.sharedFeed, &article.version, &assignment.groupID, &assignment.reason); err != nil {
+			db.ScanTime(&article.publishedAt), &article.sharedFeed, &article.version, &article.saved, &assignment.groupID, &assignment.reason); err != nil {
 			return nil, nil, fmt.Errorf("scan source of cluster %d: %w", clusterID, err)
 		}
 		assignment.articleID = article.id

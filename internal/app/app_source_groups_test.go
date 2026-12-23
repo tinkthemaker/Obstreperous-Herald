@@ -69,4 +69,16 @@ func TestHydrationAndSweepUpdateSourceGroups(t *testing.T) {
 	if got := count(); got != 1 {
 		t.Errorf("count after fetching the copy's page = %d, want 1", got)
 	}
+
+	// If grouping fails after a fetch, the sweep has to find the story again.
+	if err := application.Hydrator.HydrateArticle(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	var ungrouped int
+	if err := d.QueryRow(ctx, `SELECT count(*) FROM story_cluster_articles WHERE source_group_id IS NULL`).Scan(&ungrouped); err != nil {
+		t.Fatal(err)
+	}
+	if ungrouped != 1 {
+		t.Errorf("ungrouped articles after a fetch = %d, want 1", ungrouped)
+	}
 }

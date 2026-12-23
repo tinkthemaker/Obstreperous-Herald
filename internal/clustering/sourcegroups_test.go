@@ -240,6 +240,13 @@ func TestSourceGroupsLinkPosts(t *testing.T) {
 			t.Errorf("reason = %q, want link_post", reasons[3])
 		}
 	})
+	t.Run("saved excerpt whose page cites the target", func(t *testing.T) {
+		saved := post(3, 40, target.url)
+		saved.saved = true
+		requireSourceGroups(t, map[int64]int64{1: 1, 3: 3}, target, saved)
+		saved.contentHTML += `<p><a href="` + target.url + `">Link</a></p>`
+		requireSourceGroups(t, map[int64]int64{1: 1, 3: 1}, target, saved)
+	})
 	t.Run("posts linking to each other", func(t *testing.T) {
 		a, b := post(3, 90), post(4, 90)
 		a.linkedURLs, b.linkedURLs = []string{b.url}, []string{a.url}
@@ -302,8 +309,21 @@ func TestSourceGroupsSharedSocialFeed(t *testing.T) {
 	if reasons[3] != SourceReasonCanonicalURL {
 		t.Errorf("reason = %q, want canonical_url", reasons[3])
 	}
+	// The plain source count sees the social feed once, so its separate
+	// articles add one source and a known copy still shows.
+	reuters, copied := article(5, 12, "wire"), article(6, 13, "wire")
+	if groups, _, count := sourceTestGroups(viaA, viaB, reuters, copied); count != 2 || groups[1] == groups[2] {
+		t.Errorf("groups = %v with %d independent, want 2 and separate social articles", groups, count)
+	}
 	// Copies within the feed still match by text.
-	requireSourceGroups(t, map[int64]int64{1: 1, 2: 1}, viaA, article(2, 99, "alpha"))
+	groups, _, count := sourceTestGroups(viaA, article(2, 99, "alpha"))
+	if groups[2] != 1 || count != 1 {
+		t.Errorf("groups = %v with %d independent, want one group", groups, count)
+	}
+	// They have plain text but no HTML.
+	textOnly := article(2, 99, "alpha")
+	textOnly.contentHTML = ""
+	requireSourceGroups(t, map[int64]int64{2: 2, 3: 2}, textOnly, article(3, 10, "alpha"))
 }
 
 // Edition stores the linked page as a short post's extracted text.
@@ -384,6 +404,18 @@ func TestSourceGrouperStoresGroups(t *testing.T) {
 	wire := sourceTestText("wire", 300)
 	cluster, ids := sourceTestStore(t, d, sourceTestArticle(1, wire), sourceTestArticle(2, wire),
 		sourceTestArticle(3, sourceTestText("own", 300)))
+	if _, err := d.Exec(ctx, `UPDATE articles SET source_meta = '{"saved_via":"web"}' WHERE id = ?`, ids[2]); err != nil {
+		t.Fatal(err)
+	}
+	loaded, _, err := loadSourceArticles(ctx, d, cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, article := range loaded {
+		if article.saved != (article.id == ids[2]) {
+			t.Errorf("article %d saved = %v", article.id, article.saved)
+		}
+	}
 	grouper := NewSourceGrouper(d)
 	if err := grouper.RecomputeArticle(ctx, ids[1]); err != nil {
 		t.Fatal(err)
