@@ -572,6 +572,35 @@ func TestComparisonStaysCurrentWhenTheLimitChangesNothing(t *testing.T) {
 	}
 }
 
+func TestComparisonStaysCurrentWhenAIIsTurnedOff(t *testing.T) {
+	story := newComparisonStory(t, wireText, vergeText, arsText)
+	story.llm.reply = story.usualReply()
+	story.generate(t)
+	story.service = service.NewComparisonService(story.d)
+	if got := story.get(t); got.Status != "ready" || got.AIAvailable || got.Comparison == nil {
+		t.Errorf("without AI = %+v, want the stored comparison unchanged", got)
+	}
+}
+
+func TestComparisonCountsNewSourcesThatWereNotPicked(t *testing.T) {
+	texts := make([]string, 8)
+	for i := range texts {
+		texts[i] = strings.Repeat(fmt.Sprintf("word%d ", i), 1000)
+	}
+	story := newComparisonStory(t, texts...)
+	story.llm.reply = reply(nil, nil, nil)
+	story.generate(t)
+	late := seedArticle(t, story.d, seedFeed(t, story.d, "Late"), articleSpec{Title: "Late", ContentText: "Short.", PublishedAt: time.Now()})
+	execSeed(t, story.d, `INSERT INTO story_cluster_articles (cluster_id, article_id, source_group_id) VALUES (?, ?, ?)`, story.cluster, late, late)
+	story.group(t)
+	if got := story.get(t); got.Status != "outdated" || got.NewSourceCount != 1 {
+		t.Errorf("status = %q with %d new sources, want outdated with 1", got.Status, got.NewSourceCount)
+	}
+	if got := story.generate(t); got.Status != "ready" || got.ComparedSourceCount != 8 {
+		t.Errorf("after updating = %q, compared %d", got.Status, got.ComparedSourceCount)
+	}
+}
+
 func TestComparisonShutdownStopsAndWaits(t *testing.T) {
 	story := newComparisonStory(t, wireText, vergeText, arsText)
 	llm := &blockingLLM{started: make(chan struct{})}

@@ -168,7 +168,7 @@ func (s *ComparisonService) generate(ctx context.Context, clusterID int64) error
 		return err
 	}
 	inputs := comparisonInputs(comparison.Groups, members, settings.ComparisonTextLimit)
-	hash := s.inputHash(inputs, prompt)
+	hash := comparisonHash(inputs, prompt, s.ai.LLMModel)
 
 	started := time.Now()
 	output, err := s.askComparison(aiCtx, prompt, inputs)
@@ -264,11 +264,11 @@ func (s *ComparisonService) comparisonSetup(ctx context.Context) (model.AISettin
 // attachStored adds the stored comparison to one built from the current
 // sources, leaving out whatever those sources no longer support.
 func (s *ComparisonService) attachStored(ctx context.Context, comparison *model.ClusterComparison, members []comparisonMember) error {
-	var hash, raw string
+	var hash, llmModel, raw string
 	var generatedAt time.Time
 	err := s.db.QueryRow(ctx, `
-		SELECT input_hash, result_json, generated_at FROM story_comparisons WHERE cluster_id = ?`,
-		comparison.ClusterID).Scan(&hash, &raw, db.ScanTime(&generatedAt))
+		SELECT input_hash, model, result_json, generated_at FROM story_comparisons WHERE cluster_id = ?`,
+		comparison.ClusterID).Scan(&hash, &llmModel, &raw, db.ScanTime(&generatedAt))
 	if errors.Is(err, db.ErrNoRows) {
 		return nil
 	}
@@ -307,18 +307,24 @@ func (s *ComparisonService) attachStored(ctx context.Context, comparison *model.
 	}
 
 	inputs := comparisonInputs(comparison.Groups, members, settings.ComparisonTextLimit)
-	comparison.Status = model.ComparisonStatusReady
+	// With AI turned off there is no other model to compare with.
+	if s.ai.LLM != nil {
+		llmModel = s.ai.LLMModel
+	}
+	// Counted apart from the hash, which only covers the sources with the
+	// most text when a story has more than can be compared.
+	for _, group := range comparison.Groups {
+		if !slices.ContainsFunc(comparisonGroupIDs(group), func(id int64) bool {
+			return slices.Contains(stored.ArticleIDs, id)
+		}) {
+			comparison.NewSourceCount++
+		}
+	}
 	// Turning the check on asks for something this comparison did not do.
 	turnedOn := settings.CheckSingleSource && skipped == model.ComparisonSingleSourceOff
-	if turnedOn || hash != s.inputHash(inputs, prompt) {
+	comparison.Status = model.ComparisonStatusReady
+	if turnedOn || comparison.NewSourceCount > 0 || hash != comparisonHash(inputs, prompt, llmModel) {
 		comparison.Status = model.ComparisonStatusOutdated
-		for _, group := range comparison.Groups {
-			if !slices.ContainsFunc(comparisonGroupIDs(group), func(id int64) bool {
-				return slices.Contains(stored.ArticleIDs, id)
-			}) {
-				comparison.NewSourceCount++
-			}
-		}
 	}
 	comparison.Comparison = &result
 	comparison.ComparedSourceCount = comparedCount
@@ -396,10 +402,11 @@ func capComparisonInputs(inputs []comparisonInput, limit int) []comparisonInput 
 	return inputs
 }
 
-// inputHash identifies everything that shapes a comparison. The text limit
-// counts only through the text it leaves, because it often changes nothing.
-func (s *ComparisonService) inputHash(inputs []comparisonInput, prompt string) string {
-	parts := []string{strconv.Itoa(comparisonVersion), s.ai.LLMModel, prompt}
+// comparisonHash identifies everything that shapes a comparison. The text
+// limit counts only through the text it leaves, because it often changes
+// nothing.
+func comparisonHash(inputs []comparisonInput, prompt, llmModel string) string {
+	parts := []string{strconv.Itoa(comparisonVersion), llmModel, prompt}
 	for _, input := range inputs {
 		parts = append(parts, strconv.FormatInt(input.articleID, 10), input.title, input.text)
 	}
