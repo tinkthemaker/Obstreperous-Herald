@@ -199,7 +199,7 @@ function Results({
 }
 
 function outdatedNote(newSources: number): string {
-  if (newSources === 0) return 'The sources, settings or Edition itself have changed since this comparison.'
+  if (newSources === 0) return 'The sources or settings have changed since this comparison.'
   return `${newSources} new ${newSources === 1 ? 'source' : 'sources'} since this comparison.`
 }
 

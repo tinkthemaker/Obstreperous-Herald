@@ -141,7 +141,7 @@ describe('CompareFacts', () => {
   it.each([
     [2, '2 new sources since this comparison.'],
     [1, '1 new source since this comparison.'],
-    [0, 'The sources, settings or Edition itself have changed since this comparison.'],
+    [0, 'The sources or settings have changed since this comparison.'],
   ])('keeps an outdated comparison with %i new sources and offers an update', (count, text) => {
     const { props } = renderFacts({ comparison: comparison({ status: 'outdated', new_source_count: count }) })
     expect(screen.getByText(text)).toBeInTheDocument()

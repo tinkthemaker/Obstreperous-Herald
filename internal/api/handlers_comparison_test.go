@@ -92,7 +92,7 @@ func TestAPIGenerateComparison(t *testing.T) {
 
 	llm.err = nil
 	llm.reply = `{"single_source":[{"text":"Claim","evidence":[{"article_id":1,"quote":"this is not in the article"}]}]}`
-	if msg := decodeAPIError(t, app.requestJSON(t, http.MethodPost, path, nil), http.StatusBadGateway); !strings.Contains(msg, "could be matched to the articles") {
+	if msg := decodeAPIError(t, app.requestJSON(t, http.MethodPost, path, nil), http.StatusBadGateway); !strings.Contains(msg, "could not confirm") {
 		t.Errorf("unverified error = %q", msg)
 	}
 

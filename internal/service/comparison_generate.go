@@ -35,7 +35,7 @@ const (
 	comparisonMaxRunesPerToken = 6
 	// comparisonVersion changes when the same inputs would be compared
 	// differently, which marks stored comparisons outdated.
-	comparisonVersion = 2
+	comparisonVersion = 1
 )
 
 var (
@@ -81,6 +81,13 @@ type storedComparison struct {
 	SingleSourceSkipped string `json:"single_source_skipped"`
 	// ArticleIDs lists every article the story had, to count new sources.
 	ArticleIDs []int64 `json:"article_ids"`
+	// NoneFailed is set on an empty result when the model's statements did
+	// not fail the checks. Earlier versions stored both kinds of empty result.
+	NoneFailed bool `json:"none_failed,omitempty"`
+}
+
+func statementCount(result model.ComparisonResult) int {
+	return len(result.Shared) + len(result.SingleSource) + len(result.Conflicts)
 }
 
 // comparisonRun is one generation that several requests can wait for.
@@ -207,12 +214,13 @@ func (s *ComparisonService) generate(ctx context.Context, clusterID int64) error
 	} else {
 		stored.Result.SingleSource = single
 	}
-	kept := len(stored.Result.Shared) + len(stored.Result.SingleSource) + len(stored.Result.Conflicts)
+	kept := statementCount(stored.Result)
 	if kept == 0 && failedChecks(output, checked, settings.CheckSingleSource) {
 		slog.Error("compare story sources", "cluster_id", clusterID, "sources", len(inputs),
 			"returned", returned, "error", ErrComparisonUnverified)
 		return ErrComparisonUnverified
 	}
+	stored.NoneFailed = kept == 0
 	for _, input := range inputs {
 		text := model.ComparisonTextPartial
 		if input.fullText {
@@ -291,6 +299,9 @@ func (s *ComparisonService) attachStored(ctx context.Context, comparison *model.
 	var stored storedComparison
 	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
 		slog.Error("ignore unreadable comparison", "cluster_id", comparison.ClusterID, "error", err)
+		return nil
+	}
+	if statementCount(stored.Result) == 0 && !stored.NoneFailed {
 		return nil
 	}
 	settings, prompt, err := s.comparisonSetup(ctx)

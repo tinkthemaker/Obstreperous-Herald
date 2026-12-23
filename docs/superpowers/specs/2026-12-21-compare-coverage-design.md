@@ -55,7 +55,7 @@ Made while building phase 3:
 - **Lost connections (section 4.7):** when a proxy or the network gives up first, the next attempt looks for a finished comparison before asking for a new one. Stopping the server stops comparisons in progress.
 - **Service worker (section 4.9):** comparisons are not kept in the API cache, because an older cached reply could replace a newer comparison.
 - **Errors (section 4.7):** 422 when the text does not fit the model, 502 when the provider fails or replies with something unusable, and 504 after 3 minutes. An earlier comparison is kept in every case.
-- **Nothing verified (section 4.5):** when a model returns statements but every one fails the quote and support checks, the panel says that nothing could be matched to the articles. It does not say that no differences were found, and nothing is stored. A section the reader turned off and entries without text do not count. Comparisons stored before this rule are marked outdated.
+- **Nothing verified (section 4.5):** when a model returns statements but every one fails the quote and support checks, the panel says that nothing could be confirmed. It does not say that no differences were found, and nothing is stored. A section the reader turned off and entries without text do not count. An empty comparison stored before this rule is treated as never made.
 
 ## 1. Intent
 

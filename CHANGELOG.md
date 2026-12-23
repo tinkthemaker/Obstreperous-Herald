@@ -5,7 +5,7 @@ All notable user-facing changes to Edition are documented here. **Settings -> Re
 ## 2026-12-23: Clearer Comparison Errors
 
 ### Fixed
-- **"No clear differences" when nothing could be checked:** If an AI model returned statements for **Compare facts** but none of them could be matched to the articles, the panel said the sources had no clear differences. It now says that nothing could be matched, keeps any earlier comparison, and lets you try again. Comparisons made before this update are marked as outdated, so you can run them again.
+- **"No clear differences" when nothing could be checked:** If an AI model returned statements for **Compare facts** but none of them passed the checks against the articles, the panel said the sources had no clear differences. It now says that nothing could be confirmed, keeps any earlier comparison, and lets you try again. Empty comparisons made before this update are no longer shown, so you can run them again.
 
 ## 2026-12-22: Independent Source Counts and Compare
 

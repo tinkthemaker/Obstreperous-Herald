@@ -350,6 +350,20 @@ func TestGenerateComparisonUnverified(t *testing.T) {
 	}
 }
 
+// Earlier versions also stored an empty result when every statement failed the
+// checks, so an unmarked one says nothing about the sources.
+func TestComparisonIgnoresUnmarkedEmptyResult(t *testing.T) {
+	story := newComparisonStory(t, wireText, vergeText)
+	story.llm.reply = reply(nil, nil, nil)
+	if got := story.generate(t); got.Status != "ready" {
+		t.Fatalf("status = %q, want ready", got.Status)
+	}
+	execSeed(t, story.d, `UPDATE story_comparisons SET result_json = json_remove(result_json, '$.none_failed')`)
+	if got := story.get(t); got.Status != "none" || got.Comparison != nil {
+		t.Errorf("comparison = %+v, want none", got)
+	}
+}
+
 func TestGenerateComparisonLimitsStatements(t *testing.T) {
 	story := newComparisonStory(t, wireText, vergeText)
 	a, b := story.ids[0], story.ids[1]
