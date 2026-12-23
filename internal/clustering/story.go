@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/url"
 	"sort"
@@ -41,6 +42,7 @@ type StoryClusterer struct {
 	decider  model.Decider
 	enqueuer model.JobEnqueuer
 	cfg      StoryConfig
+	sources  *SourceGrouper
 }
 
 // NewStoryClusterer returns a clusterer with defaults applied to zero config
@@ -60,7 +62,14 @@ func NewStoryClusterer(d *db.DB, decider model.Decider, enqueuer model.JobEnqueu
 		decider:  decider,
 		enqueuer: enqueuer,
 		cfg:      cfg,
+		sources:  NewSourceGrouper(d),
 	}
+}
+
+// SourceGroups returns the grouper that keeps cluster source groups current.
+// Callers that change a cluster's members or text should share it.
+func (c *StoryClusterer) SourceGroups() *SourceGrouper {
+	return c.sources
 }
 
 type storyEmbeddedArticle struct {
@@ -166,6 +175,12 @@ func (c *StoryClusterer) ClusterArticle(ctx context.Context, articleID int64) (i
 	}
 	if err != nil {
 		return 0, err
+	}
+
+	// The independent source count is derived data, so losing it must not lose
+	// the cluster. The sweep retries clusters left without one.
+	if err := c.sources.RecomputeCluster(ctx, clusterID); err != nil && ctx.Err() == nil {
+		slog.Warn("group cluster sources", "cluster_id", clusterID, "error", err)
 	}
 
 	if ShouldRefreshOverview(articleCount, overviewArticleCount) {
@@ -772,6 +787,7 @@ func (c *StoryClusterer) attachToCluster(ctx context.Context, candidate storyCan
 				WHERE sca.cluster_id = sc.id
 			),
 			centroid = ?,
+			independent_source_count = NULL,
 			updated_at = ?
 		WHERE sc.id = ?
 		RETURNING article_count, overview_article_count`,

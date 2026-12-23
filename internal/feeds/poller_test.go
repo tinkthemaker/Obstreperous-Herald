@@ -1176,6 +1176,12 @@ func TestPollerUpdatesExistingEntryWhenUpdatedAdvancesPreservingReadAndSaved(t *
 	if err := d.QueryRow(ctx, `SELECT state_updated_at FROM articles WHERE id = ?`, initial.id).Scan(&stateUpdatedAfterFirst); err != nil {
 		t.Fatalf("query initial state_updated_at: %v", err)
 	}
+	if _, err := d.Exec(ctx, `INSERT INTO story_clusters (id, headline, first_published_at, last_published_at) VALUES (1, 'Story', ?, ?)`, db.Now(), db.Now()); err != nil {
+		t.Fatalf("insert cluster: %v", err)
+	}
+	if _, err := d.Exec(ctx, `INSERT INTO story_cluster_articles (cluster_id, article_id, source_group_id) VALUES (1, ?, ?)`, initial.id, initial.id); err != nil {
+		t.Fatalf("attach article to cluster: %v", err)
+	}
 
 	t2 := time.Now().UTC().Add(5 * time.Minute).Truncate(time.Second)
 	mu.Lock()
@@ -1197,6 +1203,14 @@ func TestPollerUpdatesExistingEntryWhenUpdatedAdvancesPreservingReadAndSaved(t *
 	}
 	if got := len(enqueuer.snapshot()); got != 1 {
 		t.Fatalf("job count after update poll = %d, want 1 (no duplicate initial jobs)", got)
+	}
+
+	var ungrouped bool
+	if err := d.QueryRow(ctx, `SELECT source_group_id IS NULL FROM story_cluster_articles WHERE article_id = ?`, initial.id).Scan(&ungrouped); err != nil {
+		t.Fatalf("query source group: %v", err)
+	}
+	if !ungrouped {
+		t.Error("changed text kept its old source group")
 	}
 
 	updated := pollerTestLoadArticles(t, d, feedID)[0]

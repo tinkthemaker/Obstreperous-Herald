@@ -231,11 +231,13 @@ func (s *StreamService) loadSyncClusters(ctx context.Context, clusterIDs []int64
 		lastPublishedAt time.Time
 		updatedAt       time.Time
 		feedbackValue   int16
+		independent     *int
 	}
 
 	rows, err := s.db.Query(ctx, `
 		SELECT sc.id, sc.headline, COALESCE(sc.overview_html, ''),
-		       sc.last_published_at, sc.updated_at, COALESCE(fb.value, 0)
+		       sc.last_published_at, sc.updated_at, COALESCE(fb.value, 0),
+		       sc.independent_source_count
 		FROM story_clusters sc
 		LEFT JOIN feedback fb ON fb.target_type = 'cluster' AND fb.target_id = sc.id
 		WHERE sc.id IN (SELECT value FROM json_each(?))
@@ -250,7 +252,7 @@ func (s *StreamService) loadSyncClusters(ctx context.Context, clusterIDs []int64
 		var rc rawCluster
 		var fb int
 		if err := rows.Scan(&rc.id, &rc.headline, &rc.overviewHTML,
-			db.ScanTime(&rc.lastPublishedAt), db.ScanTime(&rc.updatedAt), &fb); err != nil {
+			db.ScanTime(&rc.lastPublishedAt), db.ScanTime(&rc.updatedAt), &fb, &rc.independent); err != nil {
 			return nil, nil, fmt.Errorf("scan sync cluster: %w", err)
 		}
 		rc.feedbackValue = int16(fb)
@@ -359,21 +361,22 @@ func (s *StreamService) loadSyncClusters(ctx context.Context, clusterIDs []int64
 			affinity = float32(rc.feedbackValue)
 		}
 		result = append(result, model.SyncCluster{
-			ID:                rc.id,
-			Headline:          rc.headline,
-			OverviewHTML:      rc.overviewHTML,
-			PublishedAt:       rc.lastPublishedAt,
-			UpdatedAt:         rc.updatedAt,
-			IsRead:            allRead,
-			IsSaved:           anySaved,
-			IsDimmed:          rc.feedbackValue == -1 || anyDimmed,
-			AffinityScore:     affinity,
-			FeedbackValue:     rc.feedbackValue,
-			DistinctFeedCount:   len(feedIDs),
-			ArticleCount:        len(members),
-			FollowedSharerCount: followedByCluster[rc.id],
-			Topics:              sortedTopicBadges(topicByID),
-			ArticleIDs:        articleIDs,
+			ID:                     rc.id,
+			Headline:               rc.headline,
+			OverviewHTML:           rc.overviewHTML,
+			PublishedAt:            rc.lastPublishedAt,
+			UpdatedAt:              rc.updatedAt,
+			IsRead:                 allRead,
+			IsSaved:                anySaved,
+			IsDimmed:               rc.feedbackValue == -1 || anyDimmed,
+			AffinityScore:          affinity,
+			FeedbackValue:          rc.feedbackValue,
+			DistinctFeedCount:      len(feedIDs),
+			IndependentSourceCount: rc.independent,
+			ArticleCount:           len(members),
+			FollowedSharerCount:    followedByCluster[rc.id],
+			Topics:                 sortedTopicBadges(topicByID),
+			ArticleIDs:             articleIDs,
 		})
 	}
 	return result, memberIDs, nil
@@ -515,6 +518,10 @@ func (s *StreamService) loadFullArticlesByIDs(ctx context.Context, ids []int64) 
 		if articles[i].FeedKind != "manual" {
 			articles[i].SocialLinkPlatforms = platformsByArticle[articles[i].ID]
 		}
+	}
+
+	if err := s.loadSourceGroups(ctx, articles); err != nil {
+		return nil, err
 	}
 
 	sort.Slice(articles, func(i, j int) bool {

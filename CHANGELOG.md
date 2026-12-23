@@ -2,6 +2,12 @@
 
 All notable user-facing changes to Edition are documented here. **Settings -> Releases** renders these release notes directly from this file, including offline.
 
+## 2026-12-22: Independent Source Counts
+
+### Added
+- **Independent source counts:** When several sources in a story carry the same text, Edition now shows, for example, "6 sources, 2 independent". Select the label to see what that means. In the article list, copies are marked "Same text as Reuters", and short posts that only point to another article are marked "Links to Reuters". Copies are never hidden, and story ranking has not changed. Stories from the last 30 days are counted after you upgrade, without using AI.
+- **`edition source-groups`:** Writes a side-by-side report of the articles Edition treats as copies and the ones it nearly did, so you can check the counts against your own feeds.
+
 ## 2026-12-21: Background Work Survives AI Outages
 
 ### Added

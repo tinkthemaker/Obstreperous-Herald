@@ -479,6 +479,14 @@ func (p *Poller) updateExistingArticle(ctx context.Context, tx db.DBTX, feedID i
 	); err != nil {
 		return fmt.Errorf("update article %q: %w", guid, err)
 	}
+	// The new text may match other sources differently, so have the source
+	// group sweep look at this article's story again.
+	if _, err := tx.Exec(ctx, `
+		UPDATE story_cluster_articles
+		SET source_group_id = NULL, source_group_reason = NULL
+		WHERE article_id = ?`, existingID); err != nil {
+		return fmt.Errorf("reset source group of article %q: %w", guid, err)
+	}
 	return nil
 }
 

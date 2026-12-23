@@ -7,6 +7,7 @@ import (
 
 	"github.com/microcosm-cc/bluemonday"
 	"golang.org/x/net/html"
+	"golang.org/x/net/html/atom"
 )
 
 var sanitizePolicy = newSanitizePolicy()
@@ -133,4 +134,37 @@ func plainTextFromHTML(fragment string) string {
 			text.WriteByte(' ')
 		}
 	}
+}
+
+// PlainTextWithoutQuotes returns the text of an HTML fragment with
+// <blockquote> and <q> elements and everything inside them left out, so only
+// the author's own words remain. Whitespace is collapsed into single spaces.
+func PlainTextWithoutQuotes(fragment string) string {
+	context := &html.Node{Type: html.ElementNode, Data: "body", DataAtom: atom.Body}
+	nodes, err := html.ParseFragment(strings.NewReader(fragment), context)
+	if err != nil {
+		return ""
+	}
+	var text strings.Builder
+	var walk func(node *html.Node)
+	walk = func(node *html.Node) {
+		switch node.Type {
+		case html.TextNode:
+			text.WriteString(node.Data)
+			text.WriteByte(' ')
+			return
+		case html.ElementNode:
+			switch node.DataAtom {
+			case atom.Blockquote, atom.Q, atom.Script, atom.Style:
+				return
+			}
+		}
+		for child := node.FirstChild; child != nil; child = child.NextSibling {
+			walk(child)
+		}
+	}
+	for _, node := range nodes {
+		walk(node)
+	}
+	return strings.Join(strings.Fields(text.String()), " ")
 }

@@ -16,6 +16,11 @@ import {
   formatAge,
 } from '../lib/format'
 import { sanitizeHtml } from '../lib/sanitizeHtml'
+import {
+  fewerIndependentSources,
+  INDEPENDENT_SOURCES_HELP,
+  sourceGroupNote,
+} from '../lib/sourceGroups'
 import type { SwipeAction } from '../lib/uxSettings'
 import { safeExternalUrl } from '../lib/url'
 import { ExpandedArticle } from './ExpandedArticle'
@@ -392,7 +397,9 @@ export function StoryCard({
   const [overviewExpanded, setOverviewExpanded] = useState(false)
   const [coverageOpen, setCoverageOpen] = useState(false)
   const [tuneOpen, setTuneOpen] = useState(false)
+  const [sourceHelpOpen, setSourceHelpOpen] = useState(false)
   const coveragePanelId = useId()
+  const sourceHelpId = useId()
 
   useEffect(() => {
     if (!compactCards) setOverviewExpanded(false)
@@ -444,6 +451,8 @@ export function StoryCard({
     ? !expandedClusters?.has(item.id)
     : foldedClusters.has(item.id)
   const sourceCount = item.articles.length
+  const independentSources =
+    item.kind === 'cluster' ? fewerIndependentSources(item) : null
   const standaloneOpen = openArticles.has(item.id)
   const standaloneArticle = articlesById[item.id] ?? item.articles[0]
   const showRankFeedback = item.feed_kind !== 'manual'
@@ -504,9 +513,29 @@ export function StoryCard({
             compactCards ? '' : 'sm:text-[13px]'
           }`}
         >
+          {/* Outside the clipped row so its touch target can be taller. */}
+          {independentSources !== null ? (
+            <>
+              <span aria-hidden="true" className={unreadDotClass(item.is_read)} />
+              <button
+                type="button"
+                aria-expanded={sourceHelpOpen}
+                aria-controls={sourceHelpId}
+                title="What does independent mean?"
+                onClick={() => setSourceHelpOpen((open) => !open)}
+                className={`relative shrink-0 rounded font-medium underline decoration-dotted underline-offset-[3px] before:absolute before:-inset-x-1 before:-inset-y-[13px] before:content-[''] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cobalt sm:before:-inset-y-1 ${
+                  item.is_read ? 'text-subtle' : 'text-cobalt'
+                }`}
+              >
+                {clusterSourceLabel(item)}, {independentSources} independent
+              </button>
+            </>
+          ) : null}
           <div className="flex min-w-0 flex-1 items-center gap-x-2 overflow-hidden">
-            <span aria-hidden="true" className={unreadDotClass(item.is_read)} />
-            {item.kind === 'cluster' ? (
+            {independentSources !== null ? null : (
+              <span aria-hidden="true" className={unreadDotClass(item.is_read)} />
+            )}
+            {independentSources !== null ? null : item.kind === 'cluster' ? (
               <span
                 className={`shrink-0 font-medium ${
                   item.is_read ? 'text-subtle' : 'text-cobalt'
@@ -549,6 +578,16 @@ export function StoryCard({
             ))}
           </div>
         </div>
+
+        {independentSources !== null ? (
+          <p
+            id={sourceHelpId}
+            hidden={!sourceHelpOpen}
+            className="mt-1.5 max-w-[65ch] text-[13px] leading-[1.45] text-muted"
+          >
+            {INDEPENDENT_SOURCES_HELP}
+          </p>
+        ) : null}
 
         {/* Editorial serif headline */}
         <h2
@@ -936,6 +975,7 @@ export function StoryCard({
                     onToggleSave={(isSaved) => onSave(article.id, isSaved)}
                     onTimeline
                     showDivider={subIndex > 0}
+                    sourceNote={sourceGroupNote(article, item.articles)}
                   />
                 ))}
               </ol>

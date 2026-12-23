@@ -1,7 +1,7 @@
 # Design Spec: Compare Coverage and Independent Source Counts
 
 **Date:** 2026-12-21
-**Status:** Revision 2, after review on PR #2. Nothing in this spec has been built.
+**Status:** Revision 3. Phase 1 (independent source counts) is built. The compare panel is not.
 **Scope:** Two additions to story clusters: a count of how many sources did their own reporting, and an on-demand panel that compares what those sources say.
 
 ### Changes in revision 2
@@ -14,6 +14,16 @@
 - **Tests (section 8):** both real-article cases from the review are covered.
 - **Decisions (section 2):** resolved as the review recommended.
 - **Dependencies (section 7):** the job queue fixes and shared rank formula have landed.
+
+### Changes in revision 3
+
+Made while building phase 1:
+
+- **Measured (section 3.3):** both pairs from the review now group correctly.
+- **Grouping is not fully transitive (section 3.1):** link posts and shared feeds no longer connect two outlets' separate reports.
+- **Link posts count only the post's words (section 3.1):** the extracted text of a short post comes from the page it links to.
+- **Clearing and sweeping (section 3.5):** a periodic sweep replaces the one-time backfill, so it also covers edited feed text and earlier failures.
+- **Migrations:** `011_source_groups.sql` holds only the phase 1 columns. The comparison table gets its own migration in phase 3.
 
 ## 1. Intent
 
@@ -58,9 +68,14 @@ Every article in a cluster belongs to one **source group**. Two articles in the 
 1. They have the same canonical URL.
 2. They come from the same feed.
 3. One is a reprint of the other, as defined in section 3.2.
-4. One is a **link post** of the other: A's `linked_urls` include B's URL or canonical URL, and A has fewer than 150 words of its own text after quotations are removed (section 3.2, step 1).
+4. One is a **link post** of the other: A's `linked_urls` include B's URL or canonical URL, and A's feed content has fewer than 150 words after quotations are removed. Extracted text is not counted, because for a short post it comes from the page it links to.
 
-Groups are transitive: if A matches B and B matches C, all three are one group. The earliest article represents the group, with ties broken by the lowest article ID.
+Matches under rules 1 and 3 are transitive: if A matches B and B matches C, all three are one group. The earliest article represents the group, with ties broken by the lowest article ID. Rules 2 and 4 are limited, because a linkblog that covers two outlets' separate reports would otherwise make them look like one source:
+
+- A feed joins two groups only when it published the representative of both.
+- A link post joins the group of the earliest article it links to and connects it to nothing else. It never represents a group it joined this way.
+
+Rules 1 and 4 ignore home pages and other addresses that are not a specific story.
 
 **When unsure, count sources as independent.** Calling original reporting a copy is worse than missing a reprint.
 
@@ -101,10 +116,10 @@ The reviewer ran the first version of the rule on real articles. It got both of 
 
 | Pair | First version | Revised rule | Why |
 |---|---|---|---|
-| MacStories, "Rethinking iOS for Agents" (1,405 words), and Six Colors, "Apple, apps, iOS, and the agentic AI threat" (2,408 words) | Reprint (containment 0.67) | Expected: independent | The shared text is Six Colors quoting MacStories. Both articles use blockquotes, so step 1 removes most of the shared runs. |
-| Ars Technica (199 words in the feed) and Wired (785 words), both by Dan Goodin, on card skimmers | Independent (containment 0.90) | Expected: reprint, represented by Ars Technica | Wired's byline is "Dan Goodin, Ars Technica", which gives both a shared name and an outlet credit (condition c). |
+| MacStories, "Rethinking iOS for Agents" (1,405 words), and Six Colors, "Apple, apps, iOS, and the agentic AI threat" (2,408 words) | Reprint (containment 0.67) | Independent (containment 0.01) | The shared text is Six Colors quoting MacStories. Both articles use blockquotes, so step 1 removes nearly all of the shared runs. |
+| Ars Technica (199 words in the feed) and Wired (785 words), both by Dan Goodin, on card skimmers | Independent (containment 0.90) | Reprint, represented by Ars Technica | Wired's byline is "Dan Goodin, Ars Technica", which gives both a shared name and an outlet credit (condition c). |
 
-**These outcomes are expected, not measured.** Neither fix has been run against these two pairs yet. The phase 1 PR must include the `edition source-groups` report output for both pairs, with their containment after quotation removal, before it merges. If Six Colors quotes MacStories mostly inline rather than in blockquotes, step 1 will not help and the rule needs another change.
+The revised results were measured on 2026-12-22 with the phase 1 code, on the text in each outlet's feed and, for Wired, the page Edition extracts. After quotations are removed, MacStories has 808 words and Six Colors 1,407. Ars Technica has 197 words and Wired 645. Two pairs do not show how accurate the rule is in general. That is what section 3.6 is for.
 
 ### 3.4 Prototype results
 
@@ -124,20 +139,19 @@ These articles were assembled from this repository's own documentation. The resu
 
 ### 3.5 Storage and updates
 
-Migration `011_source_groups_and_comparisons.sql` adds:
+Migration `011_source_groups.sql` adds:
 
 - `story_cluster_articles.source_group_id INTEGER`: the representative article's ID, or `NULL` if not yet computed.
 - `story_cluster_articles.source_group_reason TEXT`: `canonical_url`, `same_feed`, `reprint`, `link_post`, or `NULL` for a representative. The interface and report use it.
 - `story_clusters.independent_source_count INTEGER`: `NULL` if not yet computed.
 
-Migration 010 (`010_job_retries.sql`) has landed, so 011 is the next free number.
-
 Rules:
 
 - Recompute the whole cluster after an article joins. Read text before opening the write transaction so the single write connection is not held during comparison.
 - The count is derived data. If computing it fails, log the error and leave the value `NULL`. Clustering must still succeed.
-- Recompute when retention removes a member, in `recomputeCluster`, and when a member's text is fetched again.
-- Backfill clusters from the last 30 days once after upgrade, in small batches. Older clusters stay `NULL`.
+- Recompute after retention removes a member and after a member's page is fetched. When a feed changes a member's text, the poller clears that member's group for the sweep to redo.
+- A sweep at startup and every 10 minutes recomputes clusters from the last 30 days that have no count or have a member without a group. The first sweep after an upgrade is the backfill. Older clusters stay `NULL`. The sweep needs no AI provider.
+- Update `story_clusters.updated_at` only when a group or the count changed, so an unchanged story is not synced again.
 - Readers treat `NULL` as "unknown" and fall back to `distinct_feed_count`.
 
 `distinct_feed_count` keeps its current meaning. It also decides which stories get social backlink lookups, and existing API clients read it.
@@ -159,13 +173,14 @@ Once it passes, pass `COALESCE(independent_source_count, distinct_feed_count)` t
 - **Heavily edited copies count as independent.** A reprint with 20% or more of its words changed is usually missed, so the independent count can be too high. That is the intended direction of error.
 - **Inline quotation is not removed.** A column that quotes at length in quotation marks rather than blockquotes can still be merged with its source if it meets condition (a) or (b). Stripping all quoted text would also strip the spokesperson quotes that genuine reprints share, so it is deferred until the report shows how often this happens.
 - **Bylines are often missing.** Many feeds send no author. Condition (c) then cannot help, and a shortened copy published first stays independent.
-- **Feed excerpts are short.** A feed that sends under 60 words cannot be tested until its full text is fetched.
+- **Feed excerpts are short.** A feed that sends under 60 words cannot be tested until its full text is fetched. An excerpt under 150 words that links to another article in the story is treated as a link post, even if the full article is original.
+- **Languages written without spaces** are split only at punctuation, so articles in them rarely reach 60 words and usually count as independent.
 
 ### 3.8 Display
 
 - When the count is known and lower than the number of sources, show **"6 sources, 2 independent"**. Otherwise keep the current label.
-- Next to the label, an info control explains: **"Independent means Edition found no shared text with another source in this story. Rewritten copies can still count as independent."**
-- In the source list, mark each reprint with **"Same text as Reuters"** and each link post with **"Links to Reuters"**, naming the representative source.
+- The label is a button that shows or hides an explanation: **"Independent means Edition found no shared text with another source in this story. Rewritten copies can still count as independent."**
+- In the source list, mark each reprint with **"Same text as Reuters"**, each entry with the same canonical URL **"Same article as Reuters"**, and each link post **"Links to Reuters"**, naming the representative source.
 - Never hide or collapse a reprint. The reader may prefer or only have access to that outlet.
 
 ## 4. Compare coverage
@@ -299,6 +314,8 @@ The decider is the small yes/no model Edition already calls for topic and story 
 
 ### 4.8 Storage and freshness
 
+Phase 3 adds this table in its own migration.
+
 ```sql
 CREATE TABLE story_comparisons (
 	cluster_id INTEGER PRIMARY KEY REFERENCES story_clusters(id) ON DELETE CASCADE,
@@ -340,7 +357,7 @@ Each phase is useful on its own and ships as a separate PR.
 
 | Phase | Contents | Depends on |
 |---|---|---|
-| 1 | Source groups, count, labels, sync fields, backfill, near-miss logging, and the report command | Report output for the two pairs in section 3.3 |
+| 1 (built) | Source groups, count, labels, sync fields, sweep, near-miss logging, and the report command | Nothing |
 | 2 | Compare panel with headlines and reprints, `GET` route, and offline support | Phase 1 |
 | 3 | AI comparison, output checks, cost and context handling, settings, `POST` route, prompt setting, and CLI command | Phase 2 |
 | 4 | Ranking uses the independent count | Phase 1 and a passed accuracy check |

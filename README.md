@@ -167,6 +167,7 @@ From a fresh checkout, run `npm --prefix web ci` and `make build`. Edition's sin
 ./edition recluster --days 30
 ./edition cluster-eval --out ./eval-report --days 7 --embed emb-qwen3 --deciders djev,pplx-decider-v1.3
 ./edition embed-backfill --batch-size 64
+./edition source-groups --out ./source-groups.html --days 30
 ./edition retry-jobs --dry-run
 ./edition prune --days 30 --social-days 14 --dry-run
 ./edition reset-password
@@ -179,6 +180,7 @@ From a fresh checkout, run `npm --prefix web ci` and `make build`. Edition's sin
 - **`recluster`**: Re-runs story clustering and/or topic discovery across the specified lookback window.
 - **`cluster-eval`**: Benchmarks embedding and decision model combinations against your real imported feeds and writes an HTML comparison report.
 - **`embed-backfill`**: Embeds historical articles that are missing an embedding for the configured model, newest first.
+- **`source-groups`**: Writes an HTML report of the articles Edition treats as copies of each other, and the ones it nearly did, side by side. Use it to check the "independent" source counts against your own feeds. It only reads, and the report contains article text, so keep it private.
 - **`retry-jobs`**: Gives background jobs that failed for good a fresh start, for example to group articles that an AI outage left ungrouped. A running server picks them up right away. Use `--kind story_cluster` to pick one kind and `--dry-run` to only count them.
 - **`prune`**: Deletes read/unread unsaved articles and unreferenced social posts older than the configured or flag-specified retention windows while keeping FTS5, embeddings, story clusters, and sync state consistent. Supports `--dry-run`, `--vacuum`, and `--json`.
 - **`reset-password`**: Resets a database user's password locally and invalidates existing sessions.

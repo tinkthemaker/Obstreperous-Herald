@@ -642,6 +642,7 @@ Local admin commands:
   edition cluster-eval --out <dir> [--days 7] [--embed models] [--deciders models] [--llm model] [--max-articles 0]
   edition recluster [--days 30] [--topics-only] [--run-now]
   edition embed-backfill [--batch-size 64] [--limit 0]
+  edition source-groups --out <report.html> [--days 30]
   edition retry-jobs [--kind KIND] [--dry-run]
   edition prune [--days N] [--unread-days N] [--social-days N] [--dry-run] [--vacuum] [--json]
   edition reset-password [--username <name>] [--password-stdin]
@@ -739,7 +740,7 @@ func buildSchema() map[string]any {
 			"field_projection":     "--fields a,b,c projects each item in items envelopes, top-level arrays, or single objects; dotted paths such as article.title work.",
 			"stdin_markers":        "Commands that accept '-' read stdin only when explicitly requested; batch ID commands also read piped non-TTY stdin and fail fast with exit 2 when no IDs are available.",
 			"format_exceptions":    []string{"article get --format markdown|text|html", "feeds opml-export", "agent-guide", "schema"},
-			"local_commands":       []string{"serve", "import-opml", "import-freshrss", "cluster-eval", "recluster", "embed-backfill", "retry-jobs", "prune", "reset-password", "version", "help"},
+			"local_commands":       []string{"serve", "import-opml", "import-freshrss", "cluster-eval", "recluster", "embed-backfill", "source-groups", "retry-jobs", "prune", "reset-password", "version", "help"},
 		},
 		"global_flags": globalFlags,
 		"commands":     commands,

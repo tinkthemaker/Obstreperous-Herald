@@ -19,6 +19,7 @@ export interface SubArticleRowProps {
   onToggleSave: (isSaved: boolean) => void
   showDivider?: boolean
   onTimeline?: boolean
+  sourceNote?: string | null
 }
 
 const iconButtonClass =
@@ -38,6 +39,7 @@ export function SubArticleRow({
   onToggleSave,
   showDivider = false,
   onTimeline = false,
+  sourceNote = null,
 }: SubArticleRowProps): JSX.Element {
   const display = cached ?? article
   const brief = articleExcerpt(display)
@@ -102,6 +104,14 @@ export function SubArticleRow({
             >
               {display.title}
             </span>
+            {sourceNote ? (
+              <span
+                data-source-note="true"
+                className="mt-1 max-w-full break-words text-[13px] text-subtle"
+              >
+                {sourceNote}
+              </span>
+            ) : null}
             {!open && brief ? (
               <span
                 className={`mt-1 line-clamp-3 max-w-[64ch] break-words text-[14px] leading-[1.58] ${
