@@ -35,7 +35,7 @@ const (
 	comparisonMaxRunesPerToken = 6
 	// comparisonVersion changes when the same inputs would be compared
 	// differently, which marks stored comparisons outdated.
-	comparisonVersion = 1
+	comparisonVersion = 2
 )
 
 var (
@@ -47,8 +47,9 @@ var (
 	// return a usable comparison.
 	ErrComparisonFailed = errors.New("comparison failed")
 
-	// ErrComparisonUnverified reports that the model made statements but none
-	// passed the checks, which says nothing about whether the sources differ.
+	// ErrComparisonUnverified reports that nothing is left to show because the
+	// model's statements failed the checks, which says nothing about whether
+	// the sources differ.
 	ErrComparisonUnverified = errors.New("no statement in the comparison could be verified")
 )
 
@@ -195,12 +196,6 @@ func (s *ComparisonService) generate(ctx context.Context, clusterID int64) error
 
 	checked := checkComparison(output, inputs)
 	returned := len(output.Shared) + len(output.SingleSource) + len(output.Conflicts)
-	if returned > 0 && len(checked.Shared)+len(checked.SingleSource)+len(checked.Conflicts) == 0 {
-		slog.Error("compare story sources", "cluster_id", clusterID, "sources", len(inputs),
-			"returned", returned, "error", ErrComparisonUnverified)
-		return ErrComparisonUnverified
-	}
-
 	stored := storedComparison{Result: checked, Shortened: shortened}
 	if !settings.CheckSingleSource {
 		stored.Result.SingleSource = []model.ComparisonStatement{}
@@ -211,6 +206,12 @@ func (s *ComparisonService) generate(ctx context.Context, clusterID int64) error
 		stored.SingleSourceSkipped = model.ComparisonSingleSourceUnavailable
 	} else {
 		stored.Result.SingleSource = single
+	}
+	kept := len(stored.Result.Shared) + len(stored.Result.SingleSource) + len(stored.Result.Conflicts)
+	if kept == 0 && failedChecks(output, checked, settings.CheckSingleSource) {
+		slog.Error("compare story sources", "cluster_id", clusterID, "sources", len(inputs),
+			"returned", returned, "error", ErrComparisonUnverified)
+		return ErrComparisonUnverified
 	}
 	for _, input := range inputs {
 		text := model.ComparisonTextPartial
@@ -227,7 +228,7 @@ func (s *ComparisonService) generate(ctx context.Context, clusterID int64) error
 	slog.Info("compared story sources", "cluster_id", clusterID, "sources", len(inputs),
 		"shortened", shortened,
 		"returned", returned,
-		"kept", len(stored.Result.Shared)+len(stored.Result.SingleSource)+len(stored.Result.Conflicts),
+		"kept", kept,
 		"duration_ms", time.Since(started).Milliseconds())
 
 	// The models have been paid for, so running out of time or shutting down

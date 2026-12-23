@@ -25,10 +25,12 @@ const (
 type comparisonOutput struct {
 	Shared       []comparisonOutputStatement `json:"shared"`
 	SingleSource []comparisonOutputStatement `json:"single_source"`
-	Conflicts    []struct {
-		Subject   string                      `json:"subject"`
-		Positions []comparisonOutputStatement `json:"positions"`
-	} `json:"conflicts"`
+	Conflicts    []comparisonOutputConflict  `json:"conflicts"`
+}
+
+type comparisonOutputConflict struct {
+	Subject   string                      `json:"subject"`
+	Positions []comparisonOutputStatement `json:"positions"`
 }
 
 type comparisonOutputStatement struct {
@@ -99,6 +101,22 @@ func checkComparison(output comparisonOutput, inputs []comparisonInput) model.Co
 		_, known := texts[id]
 		return id, known
 	})
+}
+
+// failedChecks reports whether the model made statements in some section and
+// none of them passed the checks. Single-source claims count only when the
+// reader wants them, and entries without text state nothing.
+func failedChecks(output comparisonOutput, checked model.ComparisonResult, singleSource bool) bool {
+	states := func(statements []comparisonOutputStatement) bool {
+		return slices.ContainsFunc(statements, func(s comparisonOutputStatement) bool {
+			return strings.TrimSpace(s.Text) != ""
+		})
+	}
+	return len(checked.Shared) == 0 && states(output.Shared) ||
+		singleSource && len(checked.SingleSource) == 0 && states(output.SingleSource) ||
+		len(checked.Conflicts) == 0 && slices.ContainsFunc(output.Conflicts, func(c comparisonOutputConflict) bool {
+			return states(c.Positions)
+		})
 }
 
 // supportedComparison applies the support rules: a shared statement needs two
