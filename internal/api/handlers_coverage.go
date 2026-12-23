@@ -92,6 +92,9 @@ func (h *handlers) generateClusterComparison(w http.ResponseWriter, r *http.Requ
 			"This model's context window is too small to compare these sources. Lower the comparison text limit in Settings.")
 	case errors.Is(err, context.DeadlineExceeded):
 		WriteError(w, http.StatusGatewayTimeout, "The comparison took too long and was stopped. Try again later.")
+	case errors.Is(err, service.ErrComparisonUnverified):
+		WriteError(w, http.StatusBadGateway,
+			"Nothing the AI model returned could be matched to the articles, so nothing is shown. Try again, or use a different model if this keeps happening.")
 	case errors.Is(err, service.ErrComparisonFailed):
 		WriteError(w, http.StatusBadGateway, "The AI provider did not return a usable comparison. Try again later.")
 	default:

@@ -19,13 +19,16 @@ import (
 	"github.com/obra/edition/internal/service"
 )
 
-type comparisonTestLLM struct{ err error }
+type comparisonTestLLM struct {
+	err   error
+	reply string
+}
 
 func (l *comparisonTestLLM) GenerateJSON(_ context.Context, _, _, _ string, out any) error {
 	if l.err != nil {
 		return l.err
 	}
-	return json.Unmarshal([]byte(`{"shared":[],"single_source":[],"conflicts":[]}`), out)
+	return json.Unmarshal([]byte(l.reply), out)
 }
 
 func TestAPIGenerateComparison(t *testing.T) {
@@ -88,6 +91,12 @@ func TestAPIGenerateComparison(t *testing.T) {
 	}
 
 	llm.err = nil
+	llm.reply = `{"single_source":[{"text":"Claim","evidence":[{"article_id":1,"quote":"this is not in the article"}]}]}`
+	if msg := decodeAPIError(t, app.requestJSON(t, http.MethodPost, path, nil), http.StatusBadGateway); !strings.Contains(msg, "could be matched to the articles") {
+		t.Errorf("unverified error = %q", msg)
+	}
+
+	llm.reply = `{"shared":[],"single_source":[],"conflicts":[]}`
 	resp := app.requestJSON(t, http.MethodPost, path, nil)
 	requireNoStore(t, resp)
 	var comparison model.ClusterComparison

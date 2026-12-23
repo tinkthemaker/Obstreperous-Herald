@@ -46,6 +46,10 @@ var (
 	// ErrComparisonFailed reports that the AI provider failed or did not
 	// return a usable comparison.
 	ErrComparisonFailed = errors.New("comparison failed")
+
+	// ErrComparisonUnverified reports that the model made statements but none
+	// passed the checks, which says nothing about whether the sources differ.
+	ErrComparisonUnverified = errors.New("no statement in the comparison could be verified")
 )
 
 // ComparisonAI is what generating a comparison needs. A nil LLM turns
@@ -189,7 +193,15 @@ func (s *ComparisonService) generate(ctx context.Context, clusterID int64) error
 		return fmt.Errorf("%w: %w", ErrComparisonFailed, err)
 	}
 
-	stored := storedComparison{Result: checkComparison(output, inputs), Shortened: shortened}
+	checked := checkComparison(output, inputs)
+	returned := len(output.Shared) + len(output.SingleSource) + len(output.Conflicts)
+	if returned > 0 && len(checked.Shared)+len(checked.SingleSource)+len(checked.Conflicts) == 0 {
+		slog.Error("compare story sources", "cluster_id", clusterID, "sources", len(inputs),
+			"returned", returned, "error", ErrComparisonUnverified)
+		return ErrComparisonUnverified
+	}
+
+	stored := storedComparison{Result: checked, Shortened: shortened}
 	if !settings.CheckSingleSource {
 		stored.Result.SingleSource = []model.ComparisonStatement{}
 		stored.SingleSourceSkipped = model.ComparisonSingleSourceOff
@@ -214,7 +226,7 @@ func (s *ComparisonService) generate(ctx context.Context, clusterID int64) error
 	}
 	slog.Info("compared story sources", "cluster_id", clusterID, "sources", len(inputs),
 		"shortened", shortened,
-		"returned", len(output.Shared)+len(output.SingleSource)+len(output.Conflicts),
+		"returned", returned,
 		"kept", len(stored.Result.Shared)+len(stored.Result.SingleSource)+len(stored.Result.Conflicts),
 		"duration_ms", time.Since(started).Milliseconds())
 

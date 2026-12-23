@@ -277,6 +277,26 @@ func TestGenerateComparisonDropsUnsupportedStatements(t *testing.T) {
 	}
 }
 
+func TestGenerateComparisonFindsNoDifferences(t *testing.T) {
+	claim := func(s *comparisonStory) string {
+		return reply(nil, []string{st("Factories", ev(s.ids[0], "They offered to sell two factories"))}, nil)
+	}
+	for name, setup := range map[string]func(*comparisonStory){
+		"model finds nothing": func(s *comparisonStory) { s.llm.reply = reply(nil, nil, nil) },
+		"only claim is found elsewhere": func(s *comparisonStory) {
+			s.llm.reply, s.decider.yes = claim(s), []string{"Source 2"}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			story := newComparisonStory(t, wireText, vergeText)
+			setup(story)
+			if got := story.generate(t); got.Status != "ready" || len(got.Comparison.SingleSource) != 0 {
+				t.Errorf("comparison = %+v, want an empty one stored", got)
+			}
+		})
+	}
+}
+
 func TestGenerateComparisonLimitsStatements(t *testing.T) {
 	story := newComparisonStory(t, wireText, vergeText)
 	a, b := story.ids[0], story.ids[1]
@@ -496,6 +516,11 @@ func TestGenerateComparisonErrorsKeepTheStoredOne(t *testing.T) {
 		if _, err := story.service.GenerateClusterComparison(context.Background(), story.cluster); !errors.Is(err, service.ErrComparisonFailed) {
 			t.Errorf("%s: err = %v, want ErrComparisonFailed", name, err)
 		}
+	}
+	story.llm.reply = reply(
+		[]string{st("Invented", ev(story.ids[0], "nobody wrote this sentence"), ev(story.ids[1], "nor was this one written"))}, nil, nil)
+	if _, err := story.service.GenerateClusterComparison(context.Background(), story.cluster); !errors.Is(err, service.ErrComparisonUnverified) {
+		t.Errorf("nothing verified: err = %v, want ErrComparisonUnverified", err)
 	}
 	if got := story.get(t); !reflect.DeepEqual(got, want) {
 		t.Errorf("stored comparison changed: %+v", got)
