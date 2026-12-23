@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -82,7 +83,11 @@ func TestOpenCreatesDirectoriesAndConfiguresPools(t *testing.T) {
 
 	// Spaces, URI delimiters (#, ?), and a literal percent must all survive
 	// DSN escaping as filesystem characters.
-	path := filepath.Join(t.TempDir(), "nested # dir", "100% deeper", "edition ? test.db")
+	name := "edition ? test.db"
+	if runtime.GOOS == "windows" {
+		name = "edition test.db" // Windows does not allow ? in file names.
+	}
+	path := filepath.Join(t.TempDir(), "nested # dir", "100% deeper", name)
 	d, err := db.Open(ctx, path)
 	if err != nil {
 		t.Fatalf("db.Open: %v", err)

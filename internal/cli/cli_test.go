@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -131,6 +132,19 @@ func newCLITest(t *testing.T, withAI bool) *cliTest {
 		env: map[string]string{
 			"XDG_CONFIG_HOME": configHome,
 		},
+	}
+}
+
+// requirePrivateFile checks that only the owner can read path. Windows has no
+// such file mode, so there it only checks that the file exists.
+func requirePrivateFile(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat private file: %v", err)
+	}
+	if perm := info.Mode().Perm(); runtime.GOOS != "windows" && perm != 0o600 {
+		t.Fatalf("permissions of %s = %o, want 600", path, perm)
 	}
 }
 
@@ -296,13 +310,7 @@ func TestCLIConfigResolutionAuthConfigureAndStatus(t *testing.T) {
 	if res.code != cli.ExitOK {
 		t.Fatalf("auth configure exit = %d, stderr = %s", res.code, res.stderr)
 	}
-	info, err := os.Stat(c.configPath())
-	if err != nil {
-		t.Fatalf("stat config file: %v", err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("config permissions = %o, want 600", perm)
-	}
+	requirePrivateFile(t, c.configPath())
 	raw, err := os.ReadFile(c.configPath())
 	if err != nil {
 		t.Fatalf("read config file: %v", err)
@@ -397,13 +405,7 @@ func TestCLIDeviceLoginSavesToken(t *testing.T) {
 	if !strings.Contains(res.stdout, "user_code") || !strings.Contains(res.stdout, "verification_uri") {
 		t.Fatalf("login output missing verification info: %s", res.stdout)
 	}
-	info, err := os.Stat(c.configPath())
-	if err != nil {
-		t.Fatalf("stat config after login: %v", err)
-	}
-	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("config permissions after login = %o, want 600", perm)
-	}
+	requirePrivateFile(t, c.configPath())
 	raw, _ := os.ReadFile(c.configPath())
 	var saved map[string]string
 	if err := json.Unmarshal(raw, &saved); err != nil {
