@@ -49,6 +49,7 @@ export interface KeyboardNavOptions {
   onToggleInto: () => void
   onToggleNotInto: () => void
   onOpenOriginal: () => void
+  onToggleCompare: () => void
   onToggleSort: () => void
   onMarkAllRead: () => void
   onJumpAllUnread: () => void
@@ -313,6 +314,9 @@ export function useKeyboardNav(options: KeyboardNavOptions): void {
           break
         case 'v':
           opts.onOpenOriginal()
+          break
+        case 'c':
+          opts.onToggleCompare()
           break
         case 'r':
           opts.onToggleSort()

@@ -1,6 +1,7 @@
 import type {
   Article,
   AuthStatus,
+  ClusterComparison,
   CoverageKind,
   Edition,
   EditionSummary,
@@ -84,6 +85,10 @@ export interface ReaderStore {
     id: number,
     refresh?: boolean,
   ) => Promise<void>
+  comparisonsById: Record<number, ClusterComparison>
+  loadingComparisonIds: Record<number, boolean>
+  comparisonErrorsById: Record<number, string>
+  loadComparison: (clusterId: number) => Promise<void>
   loadStoryVoices: (kind: 'cluster' | 'article', id: number, refresh?: boolean) => Promise<StoryVoicesSummary>
   muteSocialAccount: (accountId: number) => Promise<boolean>
   unmuteSocialAccount: (accountId: number) => Promise<boolean>

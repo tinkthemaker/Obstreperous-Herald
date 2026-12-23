@@ -1006,6 +1006,58 @@ describe('App', () => {
     ).toBe(true)
   })
 
+  it('compares a focused story with c and opens a selected source', async () => {
+    let comparisonCalls = 0
+    await renderLoadedApp(
+      readerRoutes({
+        'GET /api/clusters/100/comparison': () => {
+          comparisonCalls += 1
+          return jsonResponse({
+            cluster_id: 100,
+            status: 'none',
+            independent_source_count: 2,
+            groups: [
+              { article_id: 2, text: 'full' },
+              { article_id: 3, text: 'partial' },
+            ],
+          })
+        },
+      }),
+    )
+
+    // A standalone article has nothing to compare.
+    fireEvent.keyDown(document, { key: 'c' })
+    expect(screen.queryByRole('region', { name: 'Compare coverage' })).toBeNull()
+
+    fireEvent.click(screen.getByText('Cluster Fixture Headline'))
+    await waitFor(() => expect(focusedKey()).toBe('item-1'))
+    // Fold the source list so selecting a source has to open it.
+    fireEvent.keyDown(document, { key: 'o' })
+    expect(document.querySelector('[data-focus-key="sub-1-1"]')).toBeNull()
+
+    fireEvent.keyDown(document, { key: 'c' })
+    const panel = screen.getByRole('region', { name: 'Compare coverage' })
+    await waitFor(() =>
+      expect(within(panel).getByRole('status')).toHaveTextContent(
+        'The Verge provided only a summary.',
+      ),
+    )
+    expect(comparisonCalls).toBe(1)
+
+    fireEvent.click(within(panel).getByRole('button', { name: /Member Beta Title/ }))
+    await waitFor(() => expect(focusedKey()).toBe('sub-1-1'))
+    const row = document.querySelector('[data-focus-key="sub-1-1"]') as HTMLElement
+    const rowButton = within(row).getAllByRole('button')[0]
+    await waitFor(() => expect(rowButton).toHaveFocus())
+    expect(rowButton).toHaveAttribute('aria-expanded', 'true')
+
+    // Selecting it again keeps it open, and c works from the source too.
+    fireEvent.click(within(panel).getByRole('button', { name: /Member Beta Title/ }))
+    expect(rowButton).toHaveAttribute('aria-expanded', 'true')
+    fireEvent.keyDown(document, { key: 'c' })
+    expect(screen.queryByRole('region', { name: 'Compare coverage' })).toBeNull()
+  })
+
   it('TestMMarksClusterReadAndUpdatesSidebar', async () => {
     const fetchMock = await renderLoadedApp()
 

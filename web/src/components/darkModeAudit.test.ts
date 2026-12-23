@@ -55,6 +55,7 @@ const productionFiles = discoverProductionTsx()
 const requiredProductionFiles = [
   'App.tsx',
   'main.tsx',
+  'components/ComparePanel.tsx',
   'components/DeviceApproveScreen.tsx',
   'components/ExpandedArticle.tsx',
   'components/FeedsSettingsPane.tsx',

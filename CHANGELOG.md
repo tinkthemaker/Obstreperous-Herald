@@ -2,11 +2,15 @@
 
 All notable user-facing changes to Edition are documented here. **Settings -> Releases** renders these release notes directly from this file, including offline.
 
-## 2026-12-22: Independent Source Counts
+## 2026-12-22: Independent Source Counts and Compare
 
 ### Added
+- **Compare coverage:** Stories with at least two sources have a **Compare** button. It lists each independent source's headline, earliest first, with the outlets that carry the same text or only link to it underneath. Select a source to open its article in the list below. The panel also says which sources provided only a summary. It uses no AI, works offline, and opens with `c` on the focused story.
 - **Independent source counts:** When several sources in a story carry the same text, Edition now shows, for example, "6 sources, 2 independent". Select the label to see what that means. In the article list, copies are marked "Same text as Reuters", and short posts that only point to another article are marked "Links to Reuters". Copies are never hidden, and story ranking has not changed. Stories from the last 30 days are counted after you upgrade, without using AI.
 - **`edition source-groups`:** Writes a side-by-side report of the articles Edition treats as copies and the ones it nearly did, so you can check the counts against your own feeds.
+
+### Fixed
+- **Story buttons cut off on tablets:** The row of buttons under a story ran past the edge of the card when the sidebar left little room. It now switches to shorter labels and a **Tune** button when the card is narrow.
 
 ## 2026-12-21: Background Work Survives AI Outages
 

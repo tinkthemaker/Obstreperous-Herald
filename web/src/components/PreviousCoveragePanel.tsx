@@ -97,7 +97,7 @@ function CoverageRow({ item }: { item: PreviousCoverageItem }): JSX.Element {
   )
 }
 
-function RetryRow({
+export function RetryRow({
   error,
   onRetry,
 }: {

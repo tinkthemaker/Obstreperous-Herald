@@ -215,6 +215,21 @@ export interface PreviousCoverage {
   embedded_coverage_pct: number
 }
 
+export interface ComparisonGroup {
+  article_id: number
+  reprint_ids: number[]
+  link_post_ids: number[]
+  same_feed_ids: number[]
+  text: 'full' | 'partial'
+}
+
+export interface ClusterComparison {
+  cluster_id: number
+  status: 'none' | 'same_text'
+  independent_source_count: number | null
+  groups: ComparisonGroup[]
+}
+
 export interface DiscoveredFeed {
   url: string
   title: string

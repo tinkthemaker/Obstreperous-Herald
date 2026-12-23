@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { JSX, ReactNode } from 'react'
 import type {
   Article,
@@ -9,6 +9,7 @@ import type {
 } from '../api/types'
 import type { FocusTarget } from '../hooks/useKeyboardNav'
 import { DEFAULT_SWIPE_THRESHOLD } from '../hooks/useSwipeTriage'
+import { canCompare } from '../lib/comparison'
 import {
   articleExcerpt,
   cleanExcerptText,
@@ -27,12 +28,14 @@ import { ExpandedArticle } from './ExpandedArticle'
 import {
   IconBookmark,
   IconCheck,
+  IconCompare,
   IconHistory,
   IconMinus,
   IconSliders,
   IconThumbDown,
   IconThumbUp,
 } from './Icons'
+import { ComparePanel, type StoryCompare } from './ComparePanel'
 import { PreviousCoveragePanel } from './PreviousCoveragePanel'
 import { StoryContextPanel } from './StoryContextPanel'
 import { SubArticleRow } from './SubArticleRow'
@@ -57,6 +60,7 @@ export interface StoryCardProps {
     refresh?: boolean,
   ) => void
   swipeHandlers?: SwipeRowHandlers
+  compare?: StoryCompare
   swipeOffsetX?: number
   swipeThreshold?: number
   onFocus: (target: FocusTarget) => void
@@ -370,6 +374,7 @@ export function StoryCard({
   loadingCoverageKeys = {},
   coverageErrorsByKey = {},
   onLoadPreviousCoverage,
+  compare,
   swipeHandlers,
   swipeOffsetX,
   swipeThreshold,
@@ -400,6 +405,8 @@ export function StoryCard({
   const [sourceHelpOpen, setSourceHelpOpen] = useState(false)
   const coveragePanelId = useId()
   const sourceHelpId = useId()
+  const comparePanelId = useId()
+  const compareButtonRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
     if (!compactCards) setOverviewExpanded(false)
@@ -471,6 +478,9 @@ export function StoryCard({
   const coverage = previousCoverageByKey[coverageKey] ?? null
   const coverageLoading = loadingCoverageKeys[coverageKey] === true
   const coverageError = coverageErrorsByKey[coverageKey] ?? null
+
+  const comparable = compare !== undefined && canCompare(item)
+  const compareOpen = comparable && compare.openIds.has(item.id)
 
   const toggleCoverage = (): void => {
     const nextOpen = !coverageOpen
@@ -750,199 +760,234 @@ export function StoryCard({
           </div>
         )}
 
-        <footer
-          role="group"
-          aria-label={
-            item.kind === 'cluster' ? 'Cluster actions' : 'Article actions'
-          }
-          className={`edition-action-strip ${compactCards ? 'mt-2' : 'mt-2.5 sm:mt-3.5'} flex flex-nowrap items-center`}
-        >
-          <button
-            type="button"
-            aria-pressed={item.is_read}
+        {/* The sidebar can make a card narrow on a wide screen, so the row
+            follows the card's width. */}
+        <div className="@container">
+          <footer
+            role="group"
             aria-label={
-              item.kind === 'cluster'
-                ? item.is_read
-                  ? 'Mark cluster unread'
-                  : 'Mark cluster read'
-                : item.is_read
-                  ? 'Mark unread'
-                  : 'Mark read'
+              item.kind === 'cluster' ? 'Cluster actions' : 'Article actions'
             }
-            title={
-              item.kind === 'cluster'
-                ? item.is_read
-                  ? 'Mark cluster unread'
-                  : 'Mark cluster read'
-                : item.is_read
-                  ? 'Mark unread'
-                  : 'Mark read'
-            }
-            onClick={() =>
-              item.kind === 'cluster'
-                ? onClusterRead(item, !item.is_read)
-                : onArticleRead(item.id, !item.is_read)
-            }
-            className={`${actionButtonClass} ${
-              item.is_read ? 'edition-action-btn-active-blue' : ''
-            }`}
+            className={`edition-action-strip ${compactCards ? 'mt-2' : 'mt-2.5 sm:mt-3.5'} flex flex-nowrap items-center`}
           >
-            <IconCheck className="h-3.5 w-3.5 shrink-0" />
-            <span className="sm:hidden">Read</span>
-            <span className="hidden sm:inline">
-              {item.is_read ? 'Read' : 'Mark read'}
-            </span>
-          </button>
-
-          {item.kind === 'article' || item.articles.length > 0 ? (
             <button
               type="button"
-              aria-pressed={isItemSaved}
-              aria-label={isItemSaved ? 'Unsave' : 'Save'}
-              title={isItemSaved ? 'Unsave' : 'Save'}
-              onClick={() => {
-                if (item.kind === 'cluster') {
-                  if (savedMemberIds.length > 0) {
-                    for (const id of savedMemberIds) onSave(id, false)
-                  } else if (item.articles[0]) {
-                    onSave(item.articles[0].id, true)
-                  }
-                } else {
-                  onSave(item.id, !isItemSaved)
-                }
-              }}
+              aria-pressed={item.is_read}
+              aria-label={
+                item.kind === 'cluster'
+                  ? item.is_read
+                    ? 'Mark cluster unread'
+                    : 'Mark cluster read'
+                  : item.is_read
+                    ? 'Mark unread'
+                    : 'Mark read'
+              }
+              title={
+                item.kind === 'cluster'
+                  ? item.is_read
+                    ? 'Mark cluster unread'
+                    : 'Mark cluster read'
+                  : item.is_read
+                    ? 'Mark unread'
+                    : 'Mark read'
+              }
+              onClick={() =>
+                item.kind === 'cluster'
+                  ? onClusterRead(item, !item.is_read)
+                  : onArticleRead(item.id, !item.is_read)
+              }
               className={`${actionButtonClass} ${
-                isItemSaved ? 'edition-action-btn-active-amber' : ''
+                item.is_read ? 'edition-action-btn-active-blue' : ''
               }`}
             >
-              <IconBookmark
-                filled={isItemSaved}
-                className="h-3.5 w-3.5 shrink-0"
-              />
-              <span>{isItemSaved ? 'Saved' : 'Save'}</span>
+              <IconCheck className="h-3.5 w-3.5 shrink-0" />
+              <span className="sm:@lg:hidden">Read</span>
+              <span className="hidden sm:@lg:inline">
+                {item.is_read ? 'Read' : 'Mark read'}
+              </span>
             </button>
-          ) : null}
 
-          <button
-            type="button"
-            aria-label="Previous coverage"
-            aria-expanded={coverageOpen}
-            aria-controls={coveragePanelId}
-            onClick={toggleCoverage}
-            className={`${actionButtonClass} ${
-              coverageOpen ? 'edition-action-btn-active-blue' : ''
-            }`}
-          >
-            <IconHistory className="h-3.5 w-3.5 shrink-0" />
-            <span className="sm:hidden">Earlier</span>
-            <span className="hidden sm:inline">Previous coverage</span>
-          </button>
+            {item.kind === 'article' || item.articles.length > 0 ? (
+              <button
+                type="button"
+                aria-pressed={isItemSaved}
+                aria-label={isItemSaved ? 'Unsave' : 'Save'}
+                title={isItemSaved ? 'Unsave' : 'Save'}
+                onClick={() => {
+                  if (item.kind === 'cluster') {
+                    if (savedMemberIds.length > 0) {
+                      for (const id of savedMemberIds) onSave(id, false)
+                    } else if (item.articles[0]) {
+                      onSave(item.articles[0].id, true)
+                    }
+                  } else {
+                    onSave(item.id, !isItemSaved)
+                  }
+                }}
+                className={`${actionButtonClass} ${
+                  isItemSaved ? 'edition-action-btn-active-amber' : ''
+                }`}
+              >
+                <IconBookmark
+                  filled={isItemSaved}
+                  className="h-3.5 w-3.5 shrink-0"
+                />
+                <span>{isItemSaved ? 'Saved' : 'Save'}</span>
+              </button>
+            ) : null}
 
-          {showRankFeedback ? (
             <button
               type="button"
-              aria-label="Tune relevance"
-              aria-expanded={tuneOpen}
-              onClick={() => setTuneOpen((open) => !open)}
-              className={`${actionButtonClass} sm:hidden`}
-            >
-              <IconSliders className="h-3.5 w-3.5 shrink-0" />
-              <span>Tune</span>
-            </button>
-          ) : null}
-
-          {showRankFeedback ? (
-            <div className="ml-auto hidden items-center gap-1.5 sm:flex">
-            <button
-              type="button"
-              aria-label="More like this"
-              title="More like this"
-              aria-pressed={item.feedback_value === 1}
-              onClick={() =>
-                onFeedback(
-                  item.kind,
-                  item.id,
-                  item.feedback_value === 1 ? 0 : 1,
-                )
-              }
-              className={`${tuneButtonClass} ${
-                item.feedback_value === 1
-                  ? 'bg-cobalt-soft text-cobalt hover:bg-cobalt-soft'
-                  : tuneButtonQuietClass
+              aria-label="Previous coverage"
+              aria-expanded={coverageOpen}
+              aria-controls={coveragePanelId}
+              onClick={toggleCoverage}
+              className={`${actionButtonClass} ${
+                coverageOpen ? 'edition-action-btn-active-blue' : ''
               }`}
             >
-              <IconThumbUp />
-              <span>More</span>
+              <IconHistory className="h-3.5 w-3.5 shrink-0" />
+              <span className="sm:@xl:hidden">Earlier</span>
+              <span className="hidden sm:@xl:inline">Previous coverage</span>
             </button>
-            <button
-              type="button"
-              aria-label="Less like this"
-              title="Less like this"
-              aria-pressed={item.feedback_value === -1}
-              onClick={() =>
-                onFeedback(
-                  item.kind,
-                  item.id,
-                  item.feedback_value === -1 ? 0 : -1,
-                )
-              }
-              className={`${tuneButtonClass} ${
-                item.feedback_value === -1
-                  ? 'bg-crimson-soft text-crimson hover:bg-crimson-soft'
-                  : tuneButtonQuietClass
-              }`}
-            >
-              <IconThumbDown />
-              <span>Less</span>
-            </button>
+
+            {comparable ? (
+              <button
+                ref={compareButtonRef}
+                type="button"
+                aria-expanded={compareOpen}
+                aria-controls={comparePanelId}
+                onClick={() => compare.onToggle(item.id)}
+                className={`${actionButtonClass} ${
+                  compareOpen ? 'edition-action-btn-active-blue' : ''
+                }`}
+              >
+                <IconCompare className="h-3.5 w-3.5 shrink-0" />
+                <span>Compare</span>
+              </button>
+            ) : null}
+
+            {showRankFeedback ? (
+              <button
+                type="button"
+                aria-label="Tune relevance"
+                aria-expanded={tuneOpen}
+                onClick={() => setTuneOpen((open) => !open)}
+                className={`${actionButtonClass} sm:@lg:hidden`}
+              >
+                <IconSliders className="h-3.5 w-3.5 shrink-0" />
+                <span>Tune</span>
+              </button>
+            ) : null}
+
+            {showRankFeedback ? (
+              <div className="ml-auto hidden items-center gap-1.5 sm:@lg:flex">
+              <button
+                type="button"
+                aria-label="More like this"
+                title="More like this"
+                aria-pressed={item.feedback_value === 1}
+                onClick={() =>
+                  onFeedback(
+                    item.kind,
+                    item.id,
+                    item.feedback_value === 1 ? 0 : 1,
+                  )
+                }
+                className={`${tuneButtonClass} ${
+                  item.feedback_value === 1
+                    ? 'bg-cobalt-soft text-cobalt hover:bg-cobalt-soft'
+                    : tuneButtonQuietClass
+                }`}
+              >
+                <IconThumbUp />
+                <span>More</span>
+              </button>
+              <button
+                type="button"
+                aria-label="Less like this"
+                title="Less like this"
+                aria-pressed={item.feedback_value === -1}
+                onClick={() =>
+                  onFeedback(
+                    item.kind,
+                    item.id,
+                    item.feedback_value === -1 ? 0 : -1,
+                  )
+                }
+                className={`${tuneButtonClass} ${
+                  item.feedback_value === -1
+                    ? 'bg-crimson-soft text-crimson hover:bg-crimson-soft'
+                    : tuneButtonQuietClass
+                }`}
+              >
+                <IconThumbDown />
+                <span>Less</span>
+              </button>
+              </div>
+            ) : null}
+          </footer>
+
+          {showRankFeedback && tuneOpen ? (
+            <div className="mt-2 flex items-center gap-2 sm:@lg:hidden">
+              <button
+                type="button"
+                aria-label="More like this"
+                title="More like this"
+                aria-pressed={item.feedback_value === 1}
+                onClick={() =>
+                  onFeedback(
+                    item.kind,
+                    item.id,
+                    item.feedback_value === 1 ? 0 : 1,
+                  )
+                }
+                className={`${pillBaseClass} flex-1 justify-center ${
+                  item.feedback_value === 1
+                    ? 'border-cobalt/25 bg-cobalt-soft text-cobalt hover:bg-cobalt-soft/70'
+                    : pillQuietClass
+                }`}
+              >
+                <IconThumbUp className="h-4 w-4" />
+                <span>More like this</span>
+              </button>
+              <button
+                type="button"
+                aria-label="Less like this"
+                title="Less like this"
+                aria-pressed={item.feedback_value === -1}
+                onClick={() =>
+                  onFeedback(
+                    item.kind,
+                    item.id,
+                    item.feedback_value === -1 ? 0 : -1,
+                  )
+                }
+                className={`${pillBaseClass} flex-1 justify-center ${
+                  item.feedback_value === -1
+                    ? 'border-crimson/20 bg-crimson-soft text-crimson hover:bg-crimson-soft'
+                    : pillQuietClass
+                }`}
+              >
+                <IconThumbDown className="h-4 w-4" />
+                <span>Less like this</span>
+              </button>
             </div>
           ) : null}
-        </footer>
+        </div>
 
-        {showRankFeedback && tuneOpen ? (
-          <div className="mt-2 flex items-center gap-2 sm:hidden">
-            <button
-              type="button"
-              aria-label="More like this"
-              title="More like this"
-              aria-pressed={item.feedback_value === 1}
-              onClick={() =>
-                onFeedback(
-                  item.kind,
-                  item.id,
-                  item.feedback_value === 1 ? 0 : 1,
-                )
-              }
-              className={`${pillBaseClass} flex-1 justify-center ${
-                item.feedback_value === 1
-                  ? 'border-cobalt/25 bg-cobalt-soft text-cobalt hover:bg-cobalt-soft/70'
-                  : pillQuietClass
-              }`}
-            >
-              <IconThumbUp className="h-4 w-4" />
-              <span>More like this</span>
-            </button>
-            <button
-              type="button"
-              aria-label="Less like this"
-              title="Less like this"
-              aria-pressed={item.feedback_value === -1}
-              onClick={() =>
-                onFeedback(
-                  item.kind,
-                  item.id,
-                  item.feedback_value === -1 ? 0 : -1,
-                )
-              }
-              className={`${pillBaseClass} flex-1 justify-center ${
-                item.feedback_value === -1
-                  ? 'border-crimson/20 bg-crimson-soft text-crimson hover:bg-crimson-soft'
-                  : pillQuietClass
-              }`}
-            >
-              <IconThumbDown className="h-4 w-4" />
-              <span>Less like this</span>
-            </button>
+        {compareOpen ? (
+          <div id={comparePanelId}>
+            <ComparePanel
+              item={item}
+              comparison={compare.byId[item.id] ?? null}
+              loading={compare.loadingIds[item.id] === true}
+              error={compare.errorsById[item.id] ?? null}
+              offline={compare.offline}
+              buttonRef={compareButtonRef}
+              onRetry={() => compare.onRetry(item.id)}
+              onShowSource={(articleId) => compare.onShowSource(index, articleId)}
+            />
           </div>
         ) : null}
 

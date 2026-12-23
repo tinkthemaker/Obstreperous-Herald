@@ -19,6 +19,7 @@ function makeCallbacks() {
     onToggleInto: vi.fn<() => void>(),
     onToggleNotInto: vi.fn<() => void>(),
     onOpenOriginal: vi.fn<() => void>(),
+    onToggleCompare: vi.fn<() => void>(),
     onToggleSort: vi.fn<() => void>(),
     onMarkAllRead: vi.fn<() => void>(),
     onJumpAllUnread: vi.fn<() => void>(),
@@ -332,10 +333,13 @@ describe('useKeyboardNav', () => {
     send('=')
     send('-')
     send('v')
+    send('c')
+    send('c', { ctrlKey: true })
     send('r')
 
     expect(callbacks.onToggleRead).toHaveBeenCalledTimes(1)
     expect(callbacks.onToggleSave).toHaveBeenCalledTimes(1)
+    expect(callbacks.onToggleCompare).toHaveBeenCalledTimes(1)
     expect(callbacks.onToggleInto).toHaveBeenCalledTimes(2)
     expect(callbacks.onToggleNotInto).toHaveBeenCalledTimes(1)
     expect(callbacks.onOpenOriginal).toHaveBeenCalledTimes(1)
@@ -462,6 +466,7 @@ describe('useKeyboardNav', () => {
       '=',
       '-',
       'v',
+      'c',
       'r',
       'A',
       '/',

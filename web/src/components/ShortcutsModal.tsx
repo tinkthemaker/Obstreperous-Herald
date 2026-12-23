@@ -55,6 +55,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
         description: 'Less like this (mute to a 1-line strip, stays unread)',
       },
       { keys: ['v'], description: 'Open the original in a new tab' },
+      { keys: ['c'], description: 'Compare how the sources in a story cover it' },
     ],
   },
   {

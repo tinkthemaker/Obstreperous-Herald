@@ -315,6 +315,26 @@ export function IconHistory({
   )
 }
 
+export function IconCompare({
+  className = 'h-3.5 w-3.5',
+}: IconProps): JSX.Element {
+  return (
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.5"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      className={className}
+    >
+      <rect x="2.25" y="3" width="4.5" height="10" rx="1" />
+      <rect x="9.25" y="3" width="4.5" height="10" rx="1" />
+    </svg>
+  )
+}
+
 export function IconSliders({
   className = 'h-3.5 w-3.5',
 }: IconProps): JSX.Element {

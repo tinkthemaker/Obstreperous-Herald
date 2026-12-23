@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type {
   Article,
   Edition,
@@ -9,6 +9,7 @@ import type {
 } from '../api/types'
 import {
   createMemoryOfflineStore,
+  MAX_CACHED_COMPARISONS,
   OFFLINE_DB_VERSION,
   streamCacheKey,
 } from './offlineStore'
@@ -73,6 +74,31 @@ function makeCoverage(id: number): PreviousCoverage {
 }
 
 describe('offlineStore', () => {
+  it('keeps the most recently viewed comparisons until sign-out', async () => {
+    const store = createMemoryOfflineStore()
+    let now = 1000
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now++)
+    const save = (id: number, independent: number) =>
+      store.saveComparison({
+        cluster_id: id,
+        status: 'none',
+        independent_source_count: independent,
+        groups: [],
+      })
+    for (let id = 1; id <= MAX_CACHED_COMPARISONS; id++) await save(id, 2)
+    // Viewing the oldest again keeps it, so the second oldest goes instead.
+    await save(1, 3)
+    await save(1000, 2)
+    clock.mockRestore()
+
+    expect((await store.loadComparison(1))?.independent_source_count).toBe(3)
+    expect(await store.loadComparison(2)).toBeNull()
+    expect(await store.loadComparison(3)).not.toBeNull()
+    expect(await store.loadComparison(1000)).not.toBeNull()
+    await store.clearAll()
+    expect(await store.loadComparison(1)).toBeNull()
+  })
+
   it('stores and retrieves sidebar, stream pages, and articles', async () => {
     const store = createMemoryOfflineStore()
     const sidebar: SidebarData = {

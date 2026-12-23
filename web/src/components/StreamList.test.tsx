@@ -10,6 +10,7 @@ import type { Article, PreviousCoverage, StoryVoicesSummary, StreamItem } from '
 import type { FocusTarget } from '../hooks/useKeyboardNav'
 import { formatAge } from '../lib/format'
 import { ExpandedArticle } from './ExpandedArticle'
+import type { StoryCompare } from './ComparePanel'
 import StreamList, { type StreamListProps } from './StreamList'
 
 const BASE_NOW = new Date('2026-11-27T20:42:00.000Z')
@@ -101,6 +102,20 @@ function makeCluster(overrides: Partial<StreamItem> = {}): StreamItem {
     articles: [techmeme, ft],
     ...overrides,
   })
+}
+
+function compareProps(overrides: Partial<StoryCompare> = {}): StoryCompare {
+  return {
+    openIds: new Set<number>([500]),
+    byId: {},
+    loadingIds: {},
+    errorsById: {},
+    offline: false,
+    onToggle: vi.fn(),
+    onRetry: vi.fn(),
+    onShowSource: vi.fn(),
+    ...overrides,
+  }
 }
 
 function baseProps(
@@ -726,6 +741,63 @@ describe('StreamList', () => {
 
     fireEvent.click(link)
     expect(overview).toHaveClass('line-clamp-5')
+  })
+
+  it('offers Compare only on stories with at least two sources', () => {
+    const { rerender } = render(
+      <StreamList
+        {...baseProps([makeCluster()], { compare: compareProps({ openIds: new Set() }) })}
+      />,
+    )
+    expect(screen.getByRole('button', { name: 'Compare' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    )
+    expect(screen.queryByText('Compare coverage')).toBeNull()
+
+    rerender(
+      <StreamList
+        {...baseProps([makeItem(), makeCluster({ distinct_feed_count: 1 })], {
+          compare: compareProps(),
+        })}
+      />,
+    )
+    expect(screen.queryByRole('button', { name: 'Compare' })).toBeNull()
+    expect(screen.queryByText('Compare coverage')).toBeNull()
+  })
+
+  it('shows the comparison above the source list and returns focus on close', () => {
+    const compare = compareProps()
+    const props = baseProps([makeCluster()], { compare })
+    const { rerender } = render(<StreamList {...props} />)
+
+    const panel = screen.getByRole('region', { name: 'Compare coverage' })
+    const sources = document.querySelector('[data-focus-key="sub-0-0"]') as HTMLElement
+    expect(
+      panel.compareDocumentPosition(sources) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+
+    const headline = within(panel).getByRole('button', { name: /FT report/ })
+    fireEvent.click(headline)
+    expect(compare.onShowSource).toHaveBeenCalledWith(0, 202)
+
+    headline.focus()
+    rerender(
+      <StreamList {...props} compare={{ ...compare, openIds: new Set() }} />,
+    )
+    expect(screen.getByRole('button', { name: 'Compare' })).toHaveFocus()
+  })
+
+  it('leaves focus alone when the comparison closes from elsewhere', () => {
+    const compare = compareProps()
+    const props = baseProps([makeCluster()], { compare })
+    const { rerender } = render(<StreamList {...props} />)
+    const save = screen.getAllByRole('button', { name: 'Save' })[0]
+    save.focus()
+    rerender(
+      <StreamList {...props} compare={{ ...compare, openIds: new Set() }} />,
+    )
+    expect(save).toHaveFocus()
   })
 
   it('TestOverviewSelectionDoesNotToggleClamp', () => {
@@ -1896,7 +1968,7 @@ describe('StreamList', () => {
     expect(toggle0).toHaveTextContent('1 followed')
     expect(toggle0).toHaveTextContent('4 posts')
     expect(toggle0).toHaveAttribute('aria-expanded', 'true')
-    expect(footer0.nextElementSibling).toBe(toggle0.closest('section'))
+    expect(footer0.parentElement?.nextElementSibling).toBe(toggle0.closest('section'))
     expect(within(card0).queryByTestId('story-voices-toggle')).not.toBeInTheDocument()
     expect(within(footer0).queryByRole('button', { name: /2 sources/ })).not.toBeInTheDocument()
 
