@@ -523,7 +523,7 @@ export function StoryCard({
                 aria-controls={sourceHelpId}
                 title="What does independent mean?"
                 onClick={() => setSourceHelpOpen((open) => !open)}
-                className={`relative shrink-0 rounded font-medium underline decoration-dotted underline-offset-[3px] before:absolute before:-inset-x-1 before:-inset-y-[13px] before:content-[''] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cobalt sm:before:-inset-y-1 ${
+                className={`relative shrink-0 rounded font-medium underline decoration-dotted underline-offset-[3px] before:absolute before:-inset-x-1 before:-inset-y-[14px] before:content-[''] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-cobalt sm:before:-inset-y-1 ${
                   item.is_read ? 'text-subtle' : 'text-cobalt'
                 }`}
               >
@@ -583,7 +583,7 @@ export function StoryCard({
           <p
             id={sourceHelpId}
             hidden={!sourceHelpOpen}
-            className="mt-1.5 max-w-[65ch] text-[13px] leading-[1.45] text-muted"
+            className="mb-2 mt-1.5 max-w-[65ch] text-[13px] leading-[1.45] text-muted"
           >
             {INDEPENDENT_SOURCES_HELP}
           </p>

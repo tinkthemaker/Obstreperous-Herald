@@ -59,6 +59,16 @@ type sourceArticle struct {
 	contentText   string
 	extractedHTML string
 	publishedAt   time.Time
+	// sharedFeed marks a feed that collects links to many outlets, such as
+	// the social link feeds, so sharing it says nothing about the source.
+	sharedFeed bool
+	// version changes whenever the stored article does.
+	version string
+}
+
+// sameFeed reports whether two articles come from one publisher's feed.
+func sameFeed(a, b sourceArticle) bool {
+	return a.feedID == b.feedID && !a.sharedFeed
 }
 
 // sourceText is an article's prepared text and byline.
@@ -190,7 +200,7 @@ func groupSources(articles []sourceArticle) sourceGrouping {
 	// afterwards, so they never decide this.
 	byFeed := make(map[int64]int, n)
 	for i := range articles {
-		if linked[i] || find(i) != i {
+		if linked[i] || find(i) != i || articles[i].sharedFeed {
 			continue
 		}
 		if first, ok := byFeed[articles[i].feedID]; ok {
@@ -219,10 +229,10 @@ func groupSources(articles []sourceArticle) sourceGrouping {
 		case i == representative:
 		case linked[i]:
 			assignment.reason = SourceReasonLinkPost
+		case sameFeed(articles[i], articles[representative]):
+			assignment.reason = SourceReasonSameFeed
 		case canonical[i] != "" && canonical[i] == canonical[representative]:
 			assignment.reason = SourceReasonCanonicalURL
-		case articles[i].feedID == articles[representative].feedID:
-			assignment.reason = SourceReasonSameFeed
 		default:
 			assignment.reason = SourceReasonReprint
 		}
@@ -258,7 +268,7 @@ func sourceLinkTarget(articles []sourceArticle, texts []sourceText, i, maxWords 
 		}
 	}
 	for j := range articles {
-		if j == i || articles[j].feedID == articles[i].feedID {
+		if j == i || sameFeed(articles[i], articles[j]) {
 			continue
 		}
 		for _, raw := range []string{articles[j].url, articles[j].canonicalURL} {
@@ -376,9 +386,12 @@ func prepareSourceText(article sourceArticle) sourceText {
 }
 
 // sourceBodyHTML is the feed content, followed by the extracted page when the
-// feed content is short.
+// feed content is short. A post with links is judged on its feed content
+// alone: Edition fetches the page it links to, so two outlets citing the same
+// press release would otherwise look like copies of each other.
 func sourceBodyHTML(article sourceArticle) string {
-	if utf8.RuneCountInString(strings.TrimSpace(article.contentText)) >= storyShortBodyRunes {
+	if len(article.linkedURLs) > 0 ||
+		utf8.RuneCountInString(strings.TrimSpace(article.contentText)) >= storyShortBodyRunes {
 		return article.contentHTML
 	}
 	return article.contentHTML + "\n" + article.extractedHTML

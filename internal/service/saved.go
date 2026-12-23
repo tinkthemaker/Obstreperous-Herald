@@ -549,13 +549,26 @@ func (s *SavedService) applyExtractedPage(ctx context.Context, exec db.Execer, t
 				title, author = page.Title, page.Author
 			}
 		}
+		// The story sweep compares sources by text, so have it look again.
+		if _, err := exec.Exec(ctx, `
+			UPDATE story_cluster_articles
+			SET source_group_id = NULL, source_group_reason = NULL
+			WHERE article_id = ?`, target.ID); err != nil {
+			return err
+		}
+		// A feed article keeps the links its feed sent. They say what a short
+		// post points to, which the links on the full page do not.
+		var linkedURLs any
+		if target.FeedKind == "manual" {
+			linkedURLs = db.JSONStrings(page.LinkedURLs)
+		}
 		_, err := exec.Exec(ctx, `
 			UPDATE articles
 			SET extracted_html = ?, extracted_text = ?, extraction_status = 'ok',
-				linked_urls = ?, title = COALESCE(NULLIF(?, ''), title),
+				linked_urls = COALESCE(?, linked_urls), title = COALESCE(NULLIF(?, ''), title),
 				author = COALESCE(NULLIF(?, ''), author), state_updated_at = ?
 			WHERE id = ?`,
-			page.ExtractedHTML, page.ExtractedText, db.JSONStrings(page.LinkedURLs),
+			page.ExtractedHTML, page.ExtractedText, linkedURLs,
 			title, author, db.Now(), target.ID)
 		return err
 	}

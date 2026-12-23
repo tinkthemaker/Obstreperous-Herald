@@ -115,6 +115,13 @@ func (g *SourceGrouper) recompute(ctx context.Context, clusterID int64) error {
 		return fmt.Errorf("begin source groups of cluster %d: %w", clusterID, err)
 	}
 	defer func() { _ = tx.Rollback() }()
+	// The groups are only right for the members and text that were read, and
+	// the poller and other processes do not take this grouper's lock.
+	if current, err := sourcesUnchanged(ctx, tx, clusterID, articles); err != nil {
+		return err
+	} else if !current {
+		return errSourceMembersChanged
+	}
 	for _, assignment := range changed {
 		if _, err := tx.Exec(ctx, `
 			UPDATE story_cluster_articles
@@ -123,22 +130,6 @@ func (g *SourceGrouper) recompute(ctx context.Context, clusterID int64) error {
 			assignment.groupID, assignment.reason, clusterID, assignment.articleID); err != nil {
 			return fmt.Errorf("store source group of article %d: %w", assignment.articleID, err)
 		}
-	}
-	// Another process may have added or removed a member since the read. Then
-	// some row has no group, or a group whose article is gone.
-	var members int
-	var current bool
-	if err := tx.QueryRow(ctx, `
-		SELECT count(*), COALESCE(min(sca.source_group_id IS NOT NULL AND EXISTS (
-			SELECT 1 FROM story_cluster_articles rep
-			WHERE rep.cluster_id = sca.cluster_id AND rep.article_id = sca.source_group_id
-		)), 0)
-		FROM story_cluster_articles sca
-		WHERE sca.cluster_id = ?`, clusterID).Scan(&members, &current); err != nil {
-		return fmt.Errorf("check members of cluster %d: %w", clusterID, err)
-	}
-	if members != len(articles) || !current {
-		return errSourceMembersChanged
 	}
 	// updated_at tells synced devices to fetch the story again.
 	if _, err := tx.Exec(ctx, `
@@ -150,6 +141,40 @@ func (g *SourceGrouper) recompute(ctx context.Context, clusterID int64) error {
 		return fmt.Errorf("commit source groups of cluster %d: %w", clusterID, err)
 	}
 	return nil
+}
+
+// sourcesUnchanged reports whether a cluster still has exactly the given
+// articles, none of them modified since they were read.
+func sourcesUnchanged(ctx context.Context, tx *db.Tx, clusterID int64, articles []sourceArticle) (bool, error) {
+	versions := make(map[int64]string, len(articles))
+	for _, article := range articles {
+		versions[article.id] = article.version
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT a.id, a.state_updated_at
+		FROM story_cluster_articles sca
+		JOIN articles a ON a.id = sca.article_id
+		WHERE sca.cluster_id = ?`, clusterID)
+	if err != nil {
+		return false, fmt.Errorf("check sources of cluster %d: %w", clusterID, err)
+	}
+	defer rows.Close()
+	members := 0
+	for rows.Next() {
+		var id int64
+		var version string
+		if err := rows.Scan(&id, &version); err != nil {
+			return false, fmt.Errorf("scan source version of cluster %d: %w", clusterID, err)
+		}
+		if read, ok := versions[id]; !ok || read != version {
+			return false, nil
+		}
+		members++
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("read source versions of cluster %d: %w", clusterID, err)
+	}
+	return members == len(articles), nil
 }
 
 // Sweep groups every cluster published since the cutoff that has no count or
@@ -224,7 +249,7 @@ func loadSourceArticles(ctx context.Context, d *db.DB, clusterID int64) ([]sourc
 		SELECT a.id, a.feed_id, f.title, a.title, COALESCE(a.author, ''), a.url,
 			COALESCE(a.canonical_url, ''), a.linked_urls,
 			COALESCE(a.content_html, ''), COALESCE(a.content_text, ''),
-			COALESCE(a.extracted_html, ''), a.published_at,
+			COALESCE(a.extracted_html, ''), a.published_at, f.kind = 'social', a.state_updated_at,
 			COALESCE(sca.source_group_id, 0), COALESCE(sca.source_group_reason, '')
 		FROM story_cluster_articles sca
 		JOIN articles a ON a.id = sca.article_id
@@ -243,7 +268,7 @@ func loadSourceArticles(ctx context.Context, d *db.DB, clusterID int64) ([]sourc
 		if err := rows.Scan(&article.id, &article.feedID, &article.feedTitle, &article.title,
 			&article.author, &article.url, &article.canonicalURL, db.ScanStringSlice(&article.linkedURLs),
 			&article.contentHTML, &article.contentText, &article.extractedHTML,
-			db.ScanTime(&article.publishedAt), &assignment.groupID, &assignment.reason); err != nil {
+			db.ScanTime(&article.publishedAt), &article.sharedFeed, &article.version, &assignment.groupID, &assignment.reason); err != nil {
 			return nil, nil, fmt.Errorf("scan source of cluster %d: %w", clusterID, err)
 		}
 		assignment.articleID = article.id
@@ -277,5 +302,5 @@ func logSourceNearMisses(ctx context.Context, clusterID int64, articles []source
 func sameSourceAnyway(articles []sourceArticle, pair sourcePair) bool {
 	a, b := articles[pair.first], articles[pair.second]
 	canonical := storySpecificURL(a.canonicalURL)
-	return a.feedID == b.feedID || (canonical != "" && canonical == storySpecificURL(b.canonicalURL))
+	return sameFeed(a, b) || (canonical != "" && canonical == storySpecificURL(b.canonicalURL))
 }

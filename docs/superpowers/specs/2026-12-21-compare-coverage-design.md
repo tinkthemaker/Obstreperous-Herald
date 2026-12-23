@@ -72,7 +72,7 @@ Every article in a cluster belongs to one **source group**. Two articles in the 
 
 Matches under rules 1 and 3 are transitive: if A matches B and B matches C, all three are one group. The earliest article represents the group, with ties broken by the lowest article ID. Rules 2 and 4 are limited, because a linkblog that covers two outlets' separate reports would otherwise make them look like one source:
 
-- A feed joins two groups only when it published the representative of both.
+- A feed joins two groups only when it published the representative of both. Social link feeds never join groups, because each collects links to many outlets.
 - A link post joins the group of the earliest article it links to and connects it to nothing else. It never represents a group it joined this way.
 
 Rules 1 and 4 ignore home pages and other addresses that are not a specific story.
@@ -83,7 +83,7 @@ Rule 4 only applies inside a cluster, so a link post whose target was never fetc
 
 ### 3.2 Reprint test
 
-**Step 1: prepare the text.** Choose the HTML the same way `storyBestBody` chooses text: `content_html` when its text is long enough, otherwise `content_html` followed by `extracted_html`. Then:
+**Step 1: prepare the text.** Choose the HTML the same way `storyBestBody` chooses text: `content_html` when its text is long enough, otherwise `content_html` followed by `extracted_html`. The one difference is that `extracted_html` is ignored for an article with `linked_urls`, because Edition fetches the first linked page for those. Two outlets that cite the same press release would otherwise look like copies of each other. Then:
 
 1. Remove `<blockquote>` and `<q>` elements together with their contents.
 2. Convert the rest to plain text with the existing sanitizer helper (`plainTextFromHTML` in `internal/feeds/sanitize.go`, exported or moved as needed).
@@ -149,7 +149,7 @@ Rules:
 
 - Recompute the whole cluster after an article joins. Read text before opening the write transaction so the single write connection is not held during comparison.
 - The count is derived data. If computing it fails, log the error and leave the value `NULL`. Clustering must still succeed.
-- Recompute after retention removes a member and after a member's page is fetched. When a feed changes a member's text, the poller clears that member's group for the sweep to redo.
+- Recompute after retention removes a member and after a member's page is fetched. When a feed changes a member's text, or saving an article fetches its page, that member's group is cleared for the sweep to redo.
 - A sweep at startup and every 10 minutes recomputes clusters from the last 30 days that have no count or have a member without a group. The first sweep after an upgrade is the backfill. Older clusters stay `NULL`. The sweep needs no AI provider.
 - Update `story_clusters.updated_at` only when a group or the count changed, so an unchanged story is not synced again.
 - Readers treat `NULL` as "unknown" and fall back to `distinct_feed_count`.
@@ -179,7 +179,7 @@ Once it passes, pass `COALESCE(independent_source_count, distinct_feed_count)` t
 ### 3.8 Display
 
 - When the count is known and lower than the number of sources, show **"6 sources, 2 independent"**. Otherwise keep the current label.
-- The label is a button that shows or hides an explanation: **"Independent means Edition found no shared text with another source in this story. Rewritten copies can still count as independent."**
+- The label is a button that shows or hides an explanation: **"Sources that carry the same text are counted once. Rewritten copies can still count as independent."**
 - In the source list, mark each reprint with **"Same text as Reuters"**, each entry with the same canonical URL **"Same article as Reuters"**, and each link post **"Links to Reuters"**, naming the representative source.
 - Never hide or collapse a reprint. The reader may prefer or only have access to that outlet.
 

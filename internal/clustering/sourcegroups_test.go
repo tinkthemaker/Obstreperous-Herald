@@ -288,6 +288,37 @@ func TestSourceGroupsSharedURLAndFeed(t *testing.T) {
 	})
 }
 
+func TestSourceGroupsSharedSocialFeed(t *testing.T) {
+	article := func(id, feed int64, seed string) sourceArticle {
+		a := sourceTestArticle(id, sourceTestText(seed, 300))
+		a.feedID, a.sharedFeed = feed, feed == 99
+		return a
+	}
+	// Two outlets' stories arrive first through one social link feed.
+	viaA, viaB := article(1, 99, "alpha"), article(2, 99, "beta")
+	a, b := article(3, 10, "alpha"), article(4, 11, "beta")
+	a.canonicalURL, b.canonicalURL = viaA.canonicalURL, viaB.canonicalURL
+	reasons := requireSourceGroups(t, map[int64]int64{1: 1, 2: 2, 3: 1, 4: 2}, viaA, viaB, a, b)
+	if reasons[3] != SourceReasonCanonicalURL {
+		t.Errorf("reason = %q, want canonical_url", reasons[3])
+	}
+	// Copies within the feed still match by text.
+	requireSourceGroups(t, map[int64]int64{1: 1, 2: 1}, viaA, article(2, 99, "alpha"))
+}
+
+// Edition stores the linked page as a short post's extracted text.
+func TestSourceGroupsIgnoreTextOfLinkedPage(t *testing.T) {
+	excerpt := func(id int64, links ...string) sourceArticle {
+		article := sourceTestArticle(id, sourceTestText(fmt.Sprintf("outlet%dx", id), 30))
+		article.extractedHTML = "<p>" + sourceTestText("pressrelease", 400) + "</p>"
+		article.linkedURLs = links
+		return article
+	}
+	const release = "https://regulator.example.gov/news/ruling-1"
+	requireSourceGroups(t, map[int64]int64{1: 1, 2: 2}, excerpt(1, release), excerpt(2, release))
+	requireSourceGroups(t, map[int64]int64{1: 1, 2: 1}, excerpt(1), excerpt(2))
+}
+
 func TestSourceGroupsDoNotDependOnOrder(t *testing.T) {
 	wire := sourceTestText("wire", 400)
 	link := sourceTestArticle(5, sourceTestText("note", 40))
@@ -399,6 +430,44 @@ func TestSourceGrouperStoresGroups(t *testing.T) {
 	if err := grouper.RecomputeCluster(ctx, 999999); err != nil {
 		t.Errorf("missing cluster: %v", err)
 	}
+}
+
+func TestSourcesUnchangedNoticesEditsAndMembers(t *testing.T) {
+	ctx := context.Background()
+	d := db.NewTestDB(t)
+	cluster, ids := sourceTestStore(t, d, sourceTestArticle(1, "a"), sourceTestArticle(2, "b"))
+	check := func(articles []sourceArticle, want bool) {
+		t.Helper()
+		tx, err := d.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if got, err := sourcesUnchanged(ctx, tx, cluster, articles); err != nil || got != want {
+			t.Errorf("sourcesUnchanged = %v, %v, want %v", got, err, want)
+		}
+	}
+	load := func() []sourceArticle {
+		t.Helper()
+		articles, _, err := loadSourceArticles(ctx, d, cluster)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return articles
+	}
+	read := load()
+	check(read, true)
+	check(read[:1], false)
+	if _, err := d.Exec(ctx, `UPDATE articles SET content_html = 'new', state_updated_at = '2030-01-01T00:00:00.000000000Z' WHERE id = ?`, ids[0]); err != nil {
+		t.Fatal(err)
+	}
+	check(read, false)
+	read = load()
+	check(read, true)
+	if _, err := d.Exec(ctx, `DELETE FROM articles WHERE id = ?`, ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	check(read, false)
 }
 
 func TestSourceGrouperSweep(t *testing.T) {

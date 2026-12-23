@@ -1,7 +1,7 @@
 import type { Article, StreamItem } from '../api/types'
 
 export const INDEPENDENT_SOURCES_HELP =
-  'Independent means Edition found no shared text with another source in this story. Rewritten copies can still count as independent.'
+  'Sources that carry the same text are counted once. Rewritten copies can still count as independent.'
 
 /**
  * Returns how many of a story's sources are independent, or null when that is
@@ -21,7 +21,6 @@ export function sourceGroupNote(article: Article, members: Article[]): string | 
   if (!article.source_group_reason || article.source_group_id == null) return null
   const original = members.find((member) => member.id === article.source_group_id)
   if (!original || original.id === article.id || !original.feed_title) return null
-  if (original.feed_id === article.feed_id) return null
   switch (article.source_group_reason) {
     case 'reprint':
       return `Same text as ${original.feed_title}`
