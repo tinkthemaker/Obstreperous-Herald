@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from 'react'
-import { apiClient } from '../api/client'
+import { ApiError, apiClient } from '../api/client'
 import type { ClusterComparison } from '../api/types'
 import type { OfflineStore } from '../lib/offlineStore'
 import { describeError, isBrowserOffline } from './helpers'
@@ -21,8 +21,9 @@ function without<T>(record: Record<number, T>, id: number): Record<number, T> {
 
 /**
  * Loads story comparisons. The saved copy shows at once and a fresh one
- * replaces it, because the request is cheap and never calls an AI model. A
- * failed refresh keeps the copy on screen without complaint.
+ * replaces it, because the request is cheap and never calls an AI model.
+ * When the server cannot be reached the copy on screen stays without complaint,
+ * but an error from the server is always reported so it can be retried.
  */
 export function useComparisons(offlineStore: OfflineStore): ComparisonsResult {
   const [comparisonsById, setComparisons] = useState<Record<number, ClusterComparison>>({})
@@ -45,29 +46,33 @@ export function useComparisons(offlineStore: OfflineStore): ComparisonsResult {
       const current = (): boolean => sessionRef.current === session
       inFlightRef.current.add(clusterId)
       setLoading((prev) => ({ ...prev, [clusterId]: true }))
-      setErrors((prev) => without(prev, clusterId))
       try {
         const saved = await offlineStore.loadComparison(clusterId)
         if (saved && current()) {
           shownRef.current.add(clusterId)
           setComparisons((prev) => (prev[clusterId] ? prev : { ...prev, [clusterId]: saved }))
         }
+        if (!current()) return
         do {
           repeatRef.current.delete(clusterId)
-          if (isBrowserOffline() || !current()) return
-          const comparison = await apiClient.getClusterComparison(clusterId)
-          if (!current()) return
-          shownRef.current.add(clusterId)
-          setComparisons((prev) => ({ ...prev, [clusterId]: comparison }))
-          void offlineStore.saveComparison(comparison)
+          setErrors((prev) => without(prev, clusterId))
+          if (isBrowserOffline()) return
+          try {
+            const comparison = await apiClient.getClusterComparison(clusterId)
+            if (!current()) return
+            shownRef.current.add(clusterId)
+            setComparisons((prev) => ({ ...prev, [clusterId]: comparison }))
+            void offlineStore.saveComparison(comparison)
+          } catch (err) {
+            if (!current()) return
+            const answered = err instanceof ApiError
+            if (isBrowserOffline() || (!answered && shownRef.current.has(clusterId))) continue
+            setErrors((prev) => ({
+              ...prev,
+              [clusterId]: describeError(err, 'load the comparison'),
+            }))
+          }
         } while (repeatRef.current.has(clusterId))
-      } catch (err) {
-        if (current() && !isBrowserOffline() && !shownRef.current.has(clusterId)) {
-          setErrors((prev) => ({
-            ...prev,
-            [clusterId]: describeError(err, 'load the comparison'),
-          }))
-        }
       } finally {
         if (current()) {
           inFlightRef.current.delete(clusterId)

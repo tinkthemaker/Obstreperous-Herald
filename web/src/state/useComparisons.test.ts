@@ -1,6 +1,6 @@
 import { act, renderHook } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { apiClient } from '../api/client'
+import { ApiError, apiClient } from '../api/client'
 import type { ClusterComparison } from '../api/types'
 import { createMemoryOfflineStore } from '../lib/offlineStore'
 import { useComparisons } from './useComparisons'
@@ -66,6 +66,36 @@ describe('useComparisons', () => {
     await act(() => result.current.loadComparison(7))
     expect(result.current.comparisonsById[7]).toEqual(comparison(7, 2))
     expect(result.current.comparisonErrorsById).toEqual({})
+  })
+
+  it('reports a server error even over a saved copy', async () => {
+    const store = createMemoryOfflineStore()
+    await store.saveComparison(comparison(7, 2))
+    vi.spyOn(apiClient, 'getClusterComparison').mockRejectedValue(new ApiError(500, 'internal server error'))
+    const { result } = renderHook(() => useComparisons(store))
+    await act(() => result.current.loadComparison(7))
+    expect(result.current.comparisonsById[7]).toEqual(comparison(7, 2))
+    expect(result.current.comparisonErrorsById[7]).toBe('internal server error')
+  })
+
+  it('still asks again when the first request fails', async () => {
+    const attempts: Array<{ fail: (err: Error) => void; reply: (value: ClusterComparison) => void }> = []
+    vi.spyOn(apiClient, 'getClusterComparison').mockImplementation(
+      () => new Promise((reply, fail) => attempts.push({ reply, fail })),
+    )
+    const { result } = renderHook(() => useComparisons(createMemoryOfflineStore()))
+    await act(async () => {
+      const first = result.current.loadComparison(7)
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      await result.current.loadComparison(7)
+      attempts[0].fail(new TypeError('Failed to fetch'))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      attempts[1].reply(comparison(7, 3))
+      await first
+    })
+    expect(result.current.comparisonsById[7]?.independent_source_count).toBe(3)
+    expect(result.current.comparisonErrorsById).toEqual({})
+    expect(result.current.loadingComparisonIds).toEqual({})
   })
 
   it('asks again when the story changed during a request', async () => {

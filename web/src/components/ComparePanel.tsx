@@ -1,7 +1,7 @@
 import { useId, useLayoutEffect, useRef } from 'react'
 import type { JSX, RefObject } from 'react'
 import type { Article, ClusterComparison, StreamItem } from '../api/types'
-import { headlineGroups, sourceName, textBasisNote } from '../lib/comparison'
+import { coversSameArticles, headlineGroups, sourceName, textBasisNote } from '../lib/comparison'
 import type { HeadlineGroup, HeadlineGroups } from '../lib/comparison'
 import { formatAge } from '../lib/format'
 import { RetryRow } from './PreviousCoveragePanel'
@@ -162,11 +162,13 @@ export function ComparePanel({
     }
   }, [buttonRef])
 
-  const status = comparison
+  const current =
+    comparison !== null && coversSameArticles(comparison.groups, item.articles)
+  const status = current
     ? textBasisNote(groups)
     : loading
       ? 'Checking how much text each source provided...'
-      : offline
+      : offline && !error
         ? "You're offline. These headlines come from your saved copy."
         : ''
 
@@ -208,7 +210,7 @@ export function ComparePanel({
       <p role="status" className="mt-2 text-[12px] text-subtle empty:hidden">
         {status}
       </p>
-      {error && !offline ? <RetryRow error={error} onRetry={onRetry} /> : null}
+      {error ? <RetryRow error={error} onRetry={onRetry} /> : null}
     </section>
   )
 }

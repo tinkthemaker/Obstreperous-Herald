@@ -133,10 +133,19 @@ describe('ComparePanel', () => {
     expect(row).toHaveTextContent('From the same feed:washingtonpost.com: Headline 2')
   })
 
-  it('does not show an error while the reader is offline', () => {
-    renderPanel({ offline: true, error: 'Failed' })
-    expect(screen.queryByRole('alert')).toBeNull()
-    expect(screen.getByRole('status')).toHaveTextContent("You're offline.")
+  it('offers a retry instead of saying offline when a request failed', () => {
+    renderPanel({ offline: true, error: 'Server error' })
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument()
+    expect(screen.getByRole('status')).toBeEmptyDOMElement()
+  })
+
+  it('does not describe a changed story with an older comparison', () => {
+    renderPanel({
+      comparison,
+      item: { ...item, articles: [...item.articles, article(4, 'AP', 4)] },
+    })
+    expect(screen.getAllByRole('listitem')).toHaveLength(3)
+    expect(screen.getByRole('status')).toBeEmptyDOMElement()
   })
 
   it('keeps the headlines and offers a retry after an error', () => {

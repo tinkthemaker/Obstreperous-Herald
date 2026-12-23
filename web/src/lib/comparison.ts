@@ -79,7 +79,8 @@ function mergeSharedFeedGroups(groups: GroupIds[], articles: Article[]): GroupId
   return merged
 }
 
-function coversSameArticles(groups: GroupIds[], articles: Article[]): boolean {
+/** False when a comparison was made before the story's articles changed. */
+export function coversSameArticles(groups: GroupIds[], articles: Article[]): boolean {
   const ids = new Set(
     groups.flatMap((group) => [
       group.article_id,
