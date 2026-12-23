@@ -46,6 +46,11 @@ var (
 	// ErrComparisonFailed reports that the AI provider failed or did not
 	// return a usable comparison.
 	ErrComparisonFailed = errors.New("comparison failed")
+
+	// ErrComparisonUnverified reports that nothing is left to show because the
+	// model's statements failed the checks, which says nothing about whether
+	// the sources differ.
+	ErrComparisonUnverified = errors.New("no statement in the comparison could be verified")
 )
 
 // ComparisonAI is what generating a comparison needs. A nil LLM turns
@@ -76,6 +81,13 @@ type storedComparison struct {
 	SingleSourceSkipped string `json:"single_source_skipped"`
 	// ArticleIDs lists every article the story had, to count new sources.
 	ArticleIDs []int64 `json:"article_ids"`
+	// NoneFailed is set on an empty result when the model's statements did
+	// not fail the checks. Earlier versions stored both kinds of empty result.
+	NoneFailed bool `json:"none_failed,omitempty"`
+}
+
+func statementCount(result model.ComparisonResult) int {
+	return len(result.Shared) + len(result.SingleSource) + len(result.Conflicts)
 }
 
 // comparisonRun is one generation that several requests can wait for.
@@ -189,7 +201,9 @@ func (s *ComparisonService) generate(ctx context.Context, clusterID int64) error
 		return fmt.Errorf("%w: %w", ErrComparisonFailed, err)
 	}
 
-	stored := storedComparison{Result: checkComparison(output, inputs), Shortened: shortened}
+	checked := checkComparison(output, inputs)
+	returned := len(output.Shared) + len(output.SingleSource) + len(output.Conflicts)
+	stored := storedComparison{Result: checked, Shortened: shortened}
 	if !settings.CheckSingleSource {
 		stored.Result.SingleSource = []model.ComparisonStatement{}
 		stored.SingleSourceSkipped = model.ComparisonSingleSourceOff
@@ -200,6 +214,13 @@ func (s *ComparisonService) generate(ctx context.Context, clusterID int64) error
 	} else {
 		stored.Result.SingleSource = single
 	}
+	kept := statementCount(stored.Result)
+	if kept == 0 && failedChecks(output, checked, settings.CheckSingleSource) {
+		slog.Error("compare story sources", "cluster_id", clusterID, "sources", len(inputs),
+			"returned", returned, "error", ErrComparisonUnverified)
+		return ErrComparisonUnverified
+	}
+	stored.NoneFailed = kept == 0
 	for _, input := range inputs {
 		text := model.ComparisonTextPartial
 		if input.fullText {
@@ -214,8 +235,8 @@ func (s *ComparisonService) generate(ctx context.Context, clusterID int64) error
 	}
 	slog.Info("compared story sources", "cluster_id", clusterID, "sources", len(inputs),
 		"shortened", shortened,
-		"returned", len(output.Shared)+len(output.SingleSource)+len(output.Conflicts),
-		"kept", len(stored.Result.Shared)+len(stored.Result.SingleSource)+len(stored.Result.Conflicts),
+		"returned", returned,
+		"kept", kept,
 		"duration_ms", time.Since(started).Milliseconds())
 
 	// The models have been paid for, so running out of time or shutting down
@@ -278,6 +299,9 @@ func (s *ComparisonService) attachStored(ctx context.Context, comparison *model.
 	var stored storedComparison
 	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
 		slog.Error("ignore unreadable comparison", "cluster_id", comparison.ClusterID, "error", err)
+		return nil
+	}
+	if statementCount(stored.Result) == 0 && !stored.NoneFailed {
 		return nil
 	}
 	settings, prompt, err := s.comparisonSetup(ctx)

@@ -145,6 +145,15 @@ func (s *comparisonStory) get(t *testing.T) *model.ClusterComparison {
 	return comparison
 }
 
+func (s *comparisonStory) turnOffSingleSource(t *testing.T) {
+	t.Helper()
+	off := false
+	if _, err := service.NewAISettingsService(s.d).UpdateAISettings(context.Background(),
+		service.AISettingsPatch{CheckSingleSource: &off}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func (s *comparisonStory) storedRows(t *testing.T) int {
 	t.Helper()
 	var rows int
@@ -274,6 +283,88 @@ func TestGenerateComparisonDropsUnsupportedStatements(t *testing.T) {
 	}
 	if len(result.Conflicts) != 1 || result.Conflicts[0].Subject != "Kept" {
 		t.Errorf("conflicts = %+v, want only the supported one", result.Conflicts)
+	}
+}
+
+func TestGenerateComparisonFindsNoDifferences(t *testing.T) {
+	for name, setup := range map[string]func(*comparisonStory){
+		"model finds nothing": func(s *comparisonStory) { s.llm.reply = reply(nil, nil, nil) },
+		"only claim is found elsewhere": func(s *comparisonStory) {
+			s.llm.reply = reply(nil, []string{st("Factories", ev(s.ids[0], "They offered to sell two factories"))}, nil)
+			s.decider.yes = []string{"Source 2"}
+		},
+		"blank entries": func(s *comparisonStory) {
+			s.llm.reply = reply([]string{st("")}, []string{st(" ")}, []string{conflict(""), conflict("Price", st(""))})
+		},
+		"unverified claim of a kind that is turned off": func(s *comparisonStory) {
+			s.turnOffSingleSource(t)
+			s.llm.reply = reply(nil, []string{st("Invented", ev(s.ids[0], "nobody wrote this sentence"))}, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			story := newComparisonStory(t, wireText, vergeText)
+			setup(story)
+			if got := story.generate(t); got.Status != "ready" || len(got.Comparison.SingleSource) != 0 {
+				t.Errorf("comparison = %+v, want an empty one stored", got)
+			}
+		})
+	}
+}
+
+// A claim that passes the checks and is then left out must not hide that
+// everything else failed them.
+func TestGenerateComparisonUnverified(t *testing.T) {
+	invented := func(s *comparisonStory) string {
+		return st("Invented", ev(s.ids[0], "nobody wrote this sentence"), ev(s.ids[1], "nor was this one written"))
+	}
+	verified := func(s *comparisonStory) []string {
+		return []string{st("Factories", ev(s.ids[0], "They offered to sell two factories"))}
+	}
+	for name, setup := range map[string]func(*comparisonStory){
+		"shared":        func(s *comparisonStory) { s.llm.reply = reply([]string{invented(s)}, nil, nil) },
+		"single source": func(s *comparisonStory) { s.llm.reply = reply(nil, []string{invented(s)}, nil) },
+		"conflict": func(s *comparisonStory) {
+			s.llm.reply = reply(nil, nil, []string{conflict("Price", invented(s), invented(s))})
+		},
+		"other claim turned off": func(s *comparisonStory) {
+			s.turnOffSingleSource(t)
+			s.llm.reply = reply([]string{invented(s)}, verified(s), nil)
+		},
+		"other claim found elsewhere": func(s *comparisonStory) {
+			s.decider.yes = []string{"Source 2"}
+			s.llm.reply = reply([]string{invented(s)}, verified(s), nil)
+		},
+		"other claim of the same kind found elsewhere": func(s *comparisonStory) {
+			s.decider.yes = []string{"Source 2"}
+			s.llm.reply = reply(nil, append(verified(s), invented(s)), nil)
+		},
+		"other claim could not be checked": func(s *comparisonStory) {
+			s.decider.err = errors.New("input rejected")
+			s.llm.reply = reply([]string{invented(s)}, verified(s), nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			story := newComparisonStory(t, wireText, vergeText)
+			setup(story)
+			_, err := story.service.GenerateClusterComparison(context.Background(), story.cluster)
+			if !errors.Is(err, service.ErrComparisonUnverified) || story.storedRows(t) != 0 {
+				t.Errorf("err = %v, stored = %d, want ErrComparisonUnverified and nothing stored", err, story.storedRows(t))
+			}
+		})
+	}
+}
+
+// Earlier versions also stored an empty result when every statement failed the
+// checks, so an unmarked one says nothing about the sources.
+func TestComparisonIgnoresUnmarkedEmptyResult(t *testing.T) {
+	story := newComparisonStory(t, wireText, vergeText)
+	story.llm.reply = reply(nil, nil, nil)
+	if got := story.generate(t); got.Status != "ready" {
+		t.Fatalf("status = %q, want ready", got.Status)
+	}
+	execSeed(t, story.d, `UPDATE story_comparisons SET result_json = json_remove(result_json, '$.none_failed')`)
+	if got := story.get(t); got.Status != "none" || got.Comparison != nil {
+		t.Errorf("comparison = %+v, want none", got)
 	}
 }
 
@@ -496,6 +587,11 @@ func TestGenerateComparisonErrorsKeepTheStoredOne(t *testing.T) {
 		if _, err := story.service.GenerateClusterComparison(context.Background(), story.cluster); !errors.Is(err, service.ErrComparisonFailed) {
 			t.Errorf("%s: err = %v, want ErrComparisonFailed", name, err)
 		}
+	}
+	story.llm.reply = reply(
+		[]string{st("Invented", ev(story.ids[0], "nobody wrote this sentence"), ev(story.ids[1], "nor was this one written"))}, nil, nil)
+	if _, err := story.service.GenerateClusterComparison(context.Background(), story.cluster); !errors.Is(err, service.ErrComparisonUnverified) {
+		t.Errorf("nothing verified: err = %v, want ErrComparisonUnverified", err)
 	}
 	if got := story.get(t); !reflect.DeepEqual(got, want) {
 		t.Errorf("stored comparison changed: %+v", got)

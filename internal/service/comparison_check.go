@@ -25,10 +25,12 @@ const (
 type comparisonOutput struct {
 	Shared       []comparisonOutputStatement `json:"shared"`
 	SingleSource []comparisonOutputStatement `json:"single_source"`
-	Conflicts    []struct {
-		Subject   string                      `json:"subject"`
-		Positions []comparisonOutputStatement `json:"positions"`
-	} `json:"conflicts"`
+	Conflicts    []comparisonOutputConflict  `json:"conflicts"`
+}
+
+type comparisonOutputConflict struct {
+	Subject   string                      `json:"subject"`
+	Positions []comparisonOutputStatement `json:"positions"`
 }
 
 type comparisonOutputStatement struct {
@@ -99,6 +101,30 @@ func checkComparison(output comparisonOutput, inputs []comparisonInput) model.Co
 		_, known := texts[id]
 		return id, known
 	})
+}
+
+// failedChecks reports whether any statement the model made failed the checks.
+// Single-source claims count only when the reader wants them. Entries without
+// text state nothing, and those over a section's limit did not fail.
+func failedChecks(output comparisonOutput, checked model.ComparisonResult, singleSource bool) bool {
+	stated := func(statements []comparisonOutputStatement) int {
+		count := 0
+		for _, statement := range statements {
+			if strings.TrimSpace(statement.Text) != "" {
+				count++
+			}
+		}
+		return count
+	}
+	conflicts := 0
+	for _, conflict := range output.Conflicts {
+		if stated(conflict.Positions) > 0 {
+			conflicts++
+		}
+	}
+	return len(checked.Shared) < min(stated(output.Shared), comparisonMaxShared) ||
+		singleSource && len(checked.SingleSource) < min(stated(output.SingleSource), comparisonMaxSingle) ||
+		len(checked.Conflicts) < min(conflicts, comparisonMaxConflicts)
 }
 
 // supportedComparison applies the support rules: a shared statement needs two
