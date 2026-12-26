@@ -522,7 +522,7 @@ func runClusterEval(args []string, stdout, stderr io.Writer) int {
 	}
 	defer d.Close()
 
-	clients := app.NewAIClients(cfg, nil)
+	clients, _ := app.NewAIClientsWithDB(cfg, d, nil)
 	summary, err := clustering.RunClusterEval(ctx, d, clients.Embedder, clients.Decider, clients.LLM, clustering.EvalOptions{
 		Days:          *days,
 		EmbedModels:   normalizeEmbedModels(cfg, splitCSV(*embedModels)),
@@ -812,7 +812,8 @@ func runEmbedBackfill(args []string, stdout, stderr io.Writer) int {
 	}
 	defer d.Close()
 
-	embedder := clustering.NewArticleEmbedder(d, app.NewAIClients(cfg, nil).Embedder, jobs.NewQueue(d), cfg.EmbedModel)
+	clients, _ := app.NewAIClientsWithDB(cfg, d, nil)
+	embedder := clustering.NewArticleEmbedder(d, clients.Embedder, jobs.NewQueue(d), cfg.EmbedModel)
 
 	embedded := 0
 	for *limit == 0 || embedded < *limit {
@@ -857,8 +858,23 @@ func runBackup(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "edition backup: load config: %v\n", err)
 		return 1
 	}
+	if cfg.DatabasePath != ":memory:" && !strings.HasPrefix(cfg.DatabasePath, "file:") {
+		info, err := os.Stat(cfg.DatabasePath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(stderr, "edition backup: source database %q does not exist\n", cfg.DatabasePath)
+				return 1
+			}
+			fmt.Fprintf(stderr, "edition backup: stat source database %q: %v\n", cfg.DatabasePath, err)
+			return 1
+		}
+		if info.IsDir() {
+			fmt.Fprintf(stderr, "edition backup: source database %q is a directory\n", cfg.DatabasePath)
+			return 1
+		}
+	}
 	ctx := context.Background()
-	d, err := openDatabase(ctx, cfg)
+	d, err := db.Open(ctx, cfg.DatabasePath)
 	if err != nil {
 		fmt.Fprintf(stderr, "edition backup: %v\n", err)
 		return 1

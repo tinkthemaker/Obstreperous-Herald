@@ -187,7 +187,12 @@ func (g *EditionGenerator) GenerateEdition(ctx context.Context, now time.Time) (
 
 	summaryMD, summaryHTML, err := g.generateBlurb(ctx, briefs, periodStart, periodEnd)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, model.ErrBudgetExceeded) {
+			slog.Warn("edition overview skipped due to daily AI token budget; publishing completed briefs", "error", err)
+			summaryMD, summaryHTML = fallbackEditionSummary(briefs, g.sanitizeHTML)
+		} else {
+			return nil, err
+		}
 	}
 
 	return g.persistEdition(ctx, model.Edition{
@@ -244,7 +249,12 @@ func (g *EditionGenerator) GenerateWeeklyEdition(ctx context.Context, now time.T
 
 	summaryMD, summaryHTML, err := g.generateBlurb(ctx, briefs, periodStart, periodEnd)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, model.ErrBudgetExceeded) {
+			slog.Warn("weekly edition overview skipped due to daily AI token budget; publishing completed briefs", "error", err)
+			summaryMD, summaryHTML = fallbackEditionSummary(briefs, g.sanitizeHTML)
+		} else {
+			return nil, err
+		}
 	}
 
 	return g.persistEdition(ctx, model.Edition{
@@ -939,6 +949,31 @@ func weeklyEditionTitle(periodStart, periodEnd time.Time, timezone string) strin
 	start := periodStart.In(location)
 	end := periodEnd.In(location)
 	return fmt.Sprintf("Week of %s – %s · Weekly Edition", start.Format("Jan 2"), end.Format("Jan 2"))
+}
+
+func fallbackEditionSummary(briefs []model.EditionTopicBrief, sanitize func(string) string) (string, string) {
+	if len(briefs) == 0 {
+		return "", ""
+	}
+	var b strings.Builder
+	b.WriteString("Coverage highlights from this edition:\n")
+	for _, brief := range briefs {
+		name := strings.TrimSpace(brief.TopicName)
+		if name == "" {
+			name = brief.TopicSlug
+		}
+		if brief.StoryCount == 1 {
+			fmt.Fprintf(&b, "\n- **%s** (1 story)", name)
+		} else {
+			fmt.Fprintf(&b, "\n- **%s** (%d stories)", name, brief.StoryCount)
+		}
+	}
+	md := b.String()
+	var buf bytes.Buffer
+	if err := goldmark.Convert([]byte(md), &buf); err != nil {
+		return md, ""
+	}
+	return md, sanitize(buf.String())
 }
 
 func (g *EditionGenerator) persistEdition(ctx context.Context, edition model.Edition) (*model.Edition, error) {

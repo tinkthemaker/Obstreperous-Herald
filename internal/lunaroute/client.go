@@ -38,10 +38,10 @@ const (
 // of holding a job worker.
 const maxRetryAfter = 60 * time.Second
 
-// ErrBudgetExceeded is returned when the configured daily AI token budget has
-// been reached. Clients wrap it as transient so background jobs pause and
-// resume after UTC midnight instead of dead-lettering.
-var ErrBudgetExceeded = errors.New("ai daily token budget exceeded")
+// ErrBudgetExceeded aliases model.ErrBudgetExceeded. Clients wrap it as
+// transient so background jobs pause and resume after UTC midnight instead of
+// dead-lettering.
+var ErrBudgetExceeded = model.ErrBudgetExceeded
 
 // UsageEvent describes one completed logical AI call (across internal retries).
 type UsageEvent struct {
@@ -128,53 +128,36 @@ func (c *Client) SetBudgetCheck(fn BudgetCheck) {
 
 // do sends one JSON POST to path and returns the body of a successful
 // response, retrying transient failures up to maxAttempts total attempts.
+// Budget checks run inside the concurrency slot and usage is emitted before
+// releasing the slot so queued requests observe preceding charges.
 func (c *Client) do(ctx context.Context, path string, payload any) ([]byte, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return nil, c.errorf("encode %s request: %w", path, err)
 	}
 	modelName := extractRequestModel(body)
-	if c.budgetCheck != nil {
-		if err := c.budgetCheck(ctx); err != nil {
-			budgetErr := &model.TransientError{Err: c.errorf("%w", err)}
-			c.emitUsage(modelName, 0, nil, 0, budgetErr)
-			return nil, budgetErr
-		}
-	}
 	url := c.baseURL + path
 	started := time.Now()
 
 	var lastErr error
-	var lastStatus int
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		status, header, respBody, err := c.send(ctx, url, body)
-		if err != nil {
-			c.emitUsage(modelName, status, nil, time.Since(started), err)
-			return nil, err
-		}
-		lastStatus = status
-		if status >= http.StatusOK && status < http.StatusMultipleChoices {
-			c.emitUsage(modelName, status, respBody, time.Since(started), nil)
+		final := attempt == maxAttempts
+		respBody, status, header, err, retryable := c.attempt(ctx, url, body, modelName, started, final)
+		if err == nil {
 			return respBody, nil
 		}
-
-		apiErr := c.apiError(url, status, respBody)
-		if isTransientStatus(status) {
-			apiErr = &model.TransientError{Err: apiErr}
+		if !retryable {
+			return nil, err
 		}
-		if !isRetryableStatus(status) || isQuotaExhausted(status, respBody) {
-			c.emitUsage(modelName, status, nil, time.Since(started), apiErr)
-			return nil, apiErr
-		}
-		lastErr = apiErr
-		if attempt == maxAttempts {
+		lastErr = err
+		if final {
 			break
 		}
 
 		delay := retryBackoff(attempt)
 		if d, ok := parseRetryAfter(header.Get("Retry-After")); ok {
 			if d > maxRetryAfter {
-				tooLongErr := fmt.Errorf("%w (Retry-After %s exceeds %s; not retried)", apiErr, d.Round(time.Second), maxRetryAfter)
+				tooLongErr := fmt.Errorf("%w (Retry-After %s exceeds %s; not retried)", err, d.Round(time.Second), maxRetryAfter)
 				c.emitUsage(modelName, status, nil, time.Since(started), tooLongErr)
 				return nil, tooLongErr
 			}
@@ -190,8 +173,68 @@ func (c *Client) do(ctx context.Context, path string, payload any) ([]byte, erro
 			return nil, waitErr
 		}
 	}
-	c.emitUsage(modelName, lastStatus, nil, time.Since(started), lastErr)
 	return nil, lastErr
+}
+
+// attempt acquires the concurrency slot, verifies budget while admitted, runs
+// one HTTP request, and emits terminal usage before releasing the slot.
+func (c *Client) attempt(ctx context.Context, url string, body []byte, modelName string, started time.Time, final bool) ([]byte, int, http.Header, error, bool) {
+	select {
+	case c.sem <- struct{}{}:
+	case <-ctx.Done():
+		err := transportError(ctx, c.errorf("wait to POST %s: %w", url, ctx.Err()))
+		c.emitUsage(modelName, 0, nil, time.Since(started), err)
+		return nil, 0, nil, err, false
+	}
+	defer func() { <-c.sem }()
+
+	if c.budgetCheck != nil {
+		if err := c.budgetCheck(ctx); err != nil {
+			budgetErr := &model.TransientError{Err: c.errorf("%w", err)}
+			c.emitUsage(modelName, 0, nil, time.Since(started), budgetErr)
+			return nil, 0, nil, budgetErr, false
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		buildErr := c.errorf("build POST %s: %w", url, err)
+		c.emitUsage(modelName, 0, nil, time.Since(started), buildErr)
+		return nil, 0, nil, buildErr, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		txErr := transportError(ctx, c.errorf("POST %s: %w", url, err))
+		c.emitUsage(modelName, 0, nil, time.Since(started), txErr)
+		return nil, 0, nil, txErr, false
+	}
+	defer resp.Body.Close()
+
+	respBody, err := io.ReadAll(resp.Body)
+	if err != nil {
+		readErr := transportError(ctx, c.errorf("read POST %s response: %w", url, err))
+		c.emitUsage(modelName, resp.StatusCode, nil, time.Since(started), readErr)
+		return nil, resp.StatusCode, resp.Header, readErr, false
+	}
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		c.emitUsage(modelName, resp.StatusCode, respBody, time.Since(started), nil)
+		return respBody, resp.StatusCode, resp.Header, nil, false
+	}
+
+	apiErr := c.apiError(url, resp.StatusCode, respBody)
+	if isTransientStatus(resp.StatusCode) {
+		apiErr = &model.TransientError{Err: apiErr}
+	}
+	retryable := isRetryableStatus(resp.StatusCode) && !isQuotaExhausted(resp.StatusCode, respBody)
+	if !retryable || final {
+		c.emitUsage(modelName, resp.StatusCode, nil, time.Since(started), apiErr)
+	}
+	return nil, resp.StatusCode, resp.Header, apiErr, retryable
 }
 
 func (c *Client) emitUsage(modelName string, status int, respBody []byte, elapsed time.Duration, err error) {
@@ -247,37 +290,6 @@ func (c *Client) postJSON(ctx context.Context, path string, request, response an
 		return c.errorf("decode %s response: %w", path, err)
 	}
 	return nil
-}
-
-// send performs one HTTP attempt while holding the client's concurrency slot.
-func (c *Client) send(ctx context.Context, url string, body []byte) (int, http.Header, []byte, error) {
-	select {
-	case c.sem <- struct{}{}:
-	case <-ctx.Done():
-		return 0, nil, nil, transportError(ctx, c.errorf("wait to POST %s: %w", url, ctx.Err()))
-	}
-	defer func() { <-c.sem }()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
-	if err != nil {
-		return 0, nil, nil, c.errorf("build POST %s: %w", url, err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return 0, nil, nil, transportError(ctx, c.errorf("POST %s: %w", url, err))
-	}
-	defer resp.Body.Close()
-
-	respBody, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return 0, nil, nil, transportError(ctx, c.errorf("read POST %s response: %w", url, err))
-	}
-	return resp.StatusCode, resp.Header, respBody, nil
 }
 
 // transportError marks a connection failure or timeout as transient. A canceled

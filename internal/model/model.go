@@ -762,6 +762,10 @@ type MeteredTextGenerator interface {
 // not fit the model's context window.
 var ErrInputTooLong = errors.New("input too long for the model")
 
+// ErrBudgetExceeded marks a request skipped because the configured daily AI
+// token budget has been reached.
+var ErrBudgetExceeded = errors.New("ai daily token budget exceeded")
+
 // JobEnqueuer adds durable jobs to the Postgres queue.
 type JobEnqueuer interface {
 	Enqueue(ctx context.Context, kind string, dedupeKey string, payload any) error

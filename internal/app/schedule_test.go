@@ -75,3 +75,27 @@ func TestNextWeeklySlot(t *testing.T) {
 		t.Fatalf("NextWeeklySlot(exact) = %s, want %s", got, wantNext)
 	}
 }
+
+func TestNextScheduledSlotSpringForwardBerlin(t *testing.T) {
+	loc, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Fatalf("load tz: %v", err)
+	}
+	slots := []config.ScheduleTime{
+		{Hour: 2, Minute: 30},
+		{Hour: 3, Minute: 0},
+	}
+
+	// 2026-03-29 is Europe/Berlin spring-forward (02:00 CET -> 03:00 CEST).
+	// 02:30 resolves to 03:30 CEST, so 03:00 CEST is strictly earlier.
+	want := time.Date(2026, 3, 29, 3, 0, 0, 0, loc)
+
+	prevEvening := time.Date(2026, 3, 28, 22, 0, 0, 0, loc)
+	if got := NextScheduledSlot(prevEvening, loc, slots); !got.Equal(want) {
+		t.Fatalf("from prev evening = %s, want %s", got, want)
+	}
+	beforeTransition := time.Date(2026, 3, 29, 1, 30, 0, 0, loc)
+	if got := NextScheduledSlot(beforeTransition, loc, slots); !got.Equal(want) {
+		t.Fatalf("from before transition = %s, want %s", got, want)
+	}
+}

@@ -6,22 +6,32 @@ import (
 	"github.com/obra/edition/internal/config"
 )
 
-// NextScheduledSlot returns the earliest wall-clock slot strictly after now in
-// loc. slots must be non-empty and sorted by Hour, Minute.
+// NextScheduledSlot returns the earliest resolved wall-clock instant strictly
+// after now in loc across all configured slots. Checking every candidate on
+// both today and tomorrow preserves chronological order even when a
+// spring-forward DST transition pushes an earlier clock label past a later
+// valid slot (for example 02:30 -> 03:30 passing 03:00 in Europe/Berlin).
 func NextScheduledSlot(now time.Time, loc *time.Location, slots []config.ScheduleTime) time.Time {
 	if loc == nil {
 		loc = time.UTC
 	}
 	local := now.In(loc)
 	y, m, d := local.Date()
-	for _, slot := range slots {
-		candidate := time.Date(y, m, d, slot.Hour, slot.Minute, 0, 0, loc)
-		if candidate.After(local) {
-			return candidate
+	var best time.Time
+	found := false
+	for dayOffset := 0; dayOffset <= 2; dayOffset++ {
+		for _, slot := range slots {
+			candidate := time.Date(y, m, d+dayOffset, slot.Hour, slot.Minute, 0, 0, loc)
+			if !candidate.After(local) {
+				continue
+			}
+			if !found || candidate.Before(best) {
+				best = candidate
+				found = true
+			}
 		}
 	}
-	first := slots[0]
-	return time.Date(y, m, d+1, first.Hour, first.Minute, 0, 0, loc)
+	return best
 }
 
 // NextWeeklySlot returns the earliest weekly slot strictly after now in loc.

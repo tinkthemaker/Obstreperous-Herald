@@ -1,7 +1,9 @@
 package db_test
 
 import (
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/obra/edition/internal/db"
@@ -54,5 +56,21 @@ func TestBackupToCreatesConsistentSnapshot(t *testing.T) {
 	}
 	if got := queryInt64(t, ctx, dst, `SELECT COUNT(*) FROM articles`); got != 2 {
 		t.Fatalf("articles count = %d, want 2", got)
+	}
+
+	// Refuse overwriting the live database file itself.
+	if _, err := src.BackupTo(ctx, srcPath, true); err == nil {
+		t.Fatal("expected error when backing up onto the live database path")
+	}
+
+	// On Unix-like systems backups must be owner-only (0600).
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(destPath)
+		if err != nil {
+			t.Fatalf("stat backup: %v", err)
+		}
+		if mode := info.Mode().Perm(); mode != 0o600 {
+			t.Fatalf("backup mode = %o, want 0600", mode)
+		}
 	}
 }

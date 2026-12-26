@@ -20,7 +20,6 @@ import (
 	"github.com/obra/edition/internal/db"
 	"github.com/obra/edition/internal/feeds"
 	"github.com/obra/edition/internal/jobs"
-	"github.com/obra/edition/internal/lunaroute"
 	"github.com/obra/edition/internal/model"
 	"github.com/obra/edition/internal/ranking"
 	"github.com/obra/edition/internal/service"
@@ -200,22 +199,7 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 	if o.baseURL != "" {
 		cfg = withLunaRouteBaseURL(cfg, o.baseURL)
 	}
-	aiUsage := service.NewAIUsageService(d)
-	var budgetCheck lunaroute.BudgetCheck
-	if cfg.AIDailyTokenBudget > 0 {
-		limit := cfg.AIDailyTokenBudget
-		budgetCheck = func(checkCtx context.Context) error {
-			return aiUsage.CheckBudget(checkCtx, limit)
-		}
-	}
-	usageHook := func(ev lunaroute.UsageEvent) {
-		recCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := aiUsage.Record(recCtx, ev); err != nil {
-			slog.Warn("record ai usage failed", "role", ev.Role, "error", err)
-		}
-	}
-	aiClients := NewAIClientsWithTelemetry(cfg, o.httpClient, usageHook, budgetCheck)
+	aiClients, aiUsage := NewAIClientsWithDB(cfg, d, o.httpClient)
 
 	embedder := o.embedder
 	if embedder == nil {

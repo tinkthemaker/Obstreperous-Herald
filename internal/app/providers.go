@@ -2,12 +2,16 @@ package app
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/obra/edition/internal/config"
+	"github.com/obra/edition/internal/db"
 	"github.com/obra/edition/internal/lunaroute"
 	"github.com/obra/edition/internal/model"
+	"github.com/obra/edition/internal/service"
 )
 
 // ollamaMaxConcurrent bounds in-flight requests per Ollama role so a local
@@ -28,6 +32,28 @@ type AIClients struct {
 // client.
 func NewAIClients(cfg config.Config, httpClient *http.Client) AIClients {
 	return NewAIClientsWithTelemetry(cfg, httpClient, nil, nil)
+}
+
+// NewAIClientsWithDB builds AI clients wired to the database's ai_usage_daily
+// ledger and optional daily token budget guard. Both the server and CLI
+// maintenance commands share this constructor so budget limits apply uniformly.
+func NewAIClientsWithDB(cfg config.Config, d *db.DB, httpClient *http.Client) (AIClients, *service.AIUsageService) {
+	aiUsage := service.NewAIUsageService(d)
+	var budgetCheck lunaroute.BudgetCheck
+	if cfg.AIDailyTokenBudget > 0 {
+		limit := cfg.AIDailyTokenBudget
+		budgetCheck = func(checkCtx context.Context) error {
+			return aiUsage.CheckBudget(checkCtx, limit)
+		}
+	}
+	usageHook := func(ev lunaroute.UsageEvent) {
+		recCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := aiUsage.Record(recCtx, ev); err != nil {
+			slog.Warn("record ai usage failed", "role", ev.Role, "error", err)
+		}
+	}
+	return NewAIClientsWithTelemetry(cfg, httpClient, usageHook, budgetCheck), aiUsage
 }
 
 // NewAIClientsWithTelemetry builds one client per AI role and attaches
