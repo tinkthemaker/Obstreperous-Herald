@@ -69,23 +69,23 @@ func TestPollerAppliesRulesBeforeAI(t *testing.T) {
 		t.Fatalf("PollFeedNow: %v", err)
 	}
 
-	var adRead, kSaved bool
+	var adRead, adExcluded, kSaved bool
 	var kID int64
-	if err := d.QueryRow(ctx, `SELECT is_read FROM articles WHERE guid = '1'`).Scan(&adRead); err != nil {
+	if err := d.QueryRow(ctx, `SELECT is_read, ai_excluded FROM articles WHERE guid = '1'`).Scan(&adRead, &adExcluded); err != nil {
 		t.Fatalf("read ad article: %v", err)
 	}
 	if err := d.QueryRow(ctx, `SELECT id, is_saved FROM articles WHERE guid = '2'`).Scan(&kID, &kSaved); err != nil {
 		t.Fatalf("read kernel article: %v", err)
 	}
-	if !adRead {
-		t.Fatal("sponsored article should be auto-marked read")
+	if !adRead || !adExcluded {
+		t.Fatalf("sponsored article should be auto-marked read and ai_excluded (read=%v excluded=%v)", adRead, adExcluded)
 	}
 	if !kSaved {
 		t.Fatal("kernel article should be auto-saved")
 	}
 	var assigned int
-	if err := d.QueryRow(ctx, `SELECT COUNT(*) FROM article_topics WHERE article_id = ? AND topic_id = ?`, kID, topicID).Scan(&assigned); err != nil || assigned != 1 {
-		t.Fatalf("expected topic assigned via rule, count=%d err=%v", assigned, err)
+	if err := d.QueryRow(ctx, `SELECT COUNT(*) FROM article_topics WHERE article_id = ? AND topic_id = ? AND source = 'rule'`, kID, topicID).Scan(&assigned); err != nil || assigned != 1 {
+		t.Fatalf("expected rule-sourced topic assigned, count=%d err=%v", assigned, err)
 	}
 	if len(enq.kinds) != 1 {
 		t.Fatalf("expected only 1 AI job (ad skipped), got %v", enq.keys)
@@ -108,6 +108,10 @@ func TestPollerPermanentRedirectAnd404SelfHealing(t *testing.T) {
 		w.Header().Set("Content-Type", "application/rss+xml")
 		_, _ = w.Write([]byte(rss))
 	})
+	mux.HandleFunc("/healed.xml", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/rss+xml")
+		_, _ = w.Write([]byte(rss))
+	})
 	mux.HandleFunc("/gone", func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 	})
@@ -117,7 +121,7 @@ func TestPollerPermanentRedirectAnd404SelfHealing(t *testing.T) {
 	var permID, tempID, goneID int64
 	_ = d.WriteQueryRow(ctx, `INSERT INTO feeds (kind, url, title) VALUES ('rss', ?, 'Perm') RETURNING id`, srv.URL+"/perm").Scan(&permID)
 	_ = d.WriteQueryRow(ctx, `INSERT INTO feeds (kind, url, title) VALUES ('rss', ?, 'Temp') RETURNING id`, srv.URL+"/temp").Scan(&tempID)
-	_ = d.WriteQueryRow(ctx, `INSERT INTO feeds (kind, url, title, error_count) VALUES ('rss', ?, 'Gone', 2) RETURNING id`, srv.URL+"/gone").Scan(&goneID)
+	_ = d.WriteQueryRow(ctx, `INSERT INTO feeds (kind, url, title, error_count, last_error) VALUES ('rss', ?, 'Gone', 2, 'HTTP 404') RETURNING id`, srv.URL+"/gone").Scan(&goneID)
 
 	disc := &stubDiscoverer{feeds: []model.DiscoveredFeed{{URL: srv.URL + "/healed.xml", Title: "Healed"}}}
 	poller := NewPoller(d, srv.Client(), nil, 1).WithDiscoverer(disc)

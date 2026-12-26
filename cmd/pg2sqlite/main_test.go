@@ -290,8 +290,10 @@ var derivedSQLiteTables = map[string]bool{
 // sqliteOnlyColumns are columns the SQLite schema adds for local behavior and
 // that Postgres has no source column for, so copySpecs must not copy them.
 var sqliteOnlyColumns = map[string]map[string]bool{
-	"feeds": {"unsubscribed_at": true},    // soft-unsubscribe state
-	"jobs":  {"transient_attempts": true}, // provider-outage retry count
+	"feeds":          {"unsubscribed_at": true}, // soft-unsubscribe state
+	"jobs":           {"transient_attempts": true}, // provider-outage retry count
+	"articles":       {"ai_excluded": true}, // rule-based AI exclusion flag
+	"article_topics": {"source": true}, // 'ai' vs 'rule' topic provenance
 	// Source groups are derived; the server computes them after the import.
 	"story_clusters":         {"independent_source_count": true},
 	"story_cluster_articles": {"source_group_id": true, "source_group_reason": true},

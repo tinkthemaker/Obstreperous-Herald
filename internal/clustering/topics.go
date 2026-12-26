@@ -881,7 +881,7 @@ func (m *TopicManager) BackfillTopic(ctx context.Context, topicID int64, lookbac
 	}
 	if len(dropIDs) > 0 {
 		if _, err := tx.Exec(ctx,
-			`DELETE FROM article_topics WHERE topic_id = ? AND article_id IN (SELECT value FROM json_each(?))`,
+			`DELETE FROM article_topics WHERE topic_id = ? AND source <> 'rule' AND article_id IN (SELECT value FROM json_each(?))`,
 			topicID, db.JSONInt64s(dropIDs)); err != nil {
 			return 0, fmt.Errorf("prune non-matching articles for topic %d: %w", topicID, err)
 		}
@@ -1159,7 +1159,7 @@ func (m *TopicManager) topicReplaceAssignments(ctx context.Context, articleID in
 
 	if len(selected) == 0 {
 		if _, err := tx.Exec(ctx,
-			`DELETE FROM article_topics WHERE article_id = ?`, articleID); err != nil {
+			`DELETE FROM article_topics WHERE article_id = ? AND source <> 'rule'`, articleID); err != nil {
 			return fmt.Errorf("clear topic assignments for article %d: %w", articleID, err)
 		}
 	} else {
@@ -1169,17 +1169,17 @@ func (m *TopicManager) topicReplaceAssignments(ctx context.Context, articleID in
 		}
 		if _, err := tx.Exec(ctx,
 			`DELETE FROM article_topics
-			 WHERE article_id = ? AND topic_id NOT IN (SELECT value FROM json_each(?))`,
+			 WHERE article_id = ? AND source <> 'rule' AND topic_id NOT IN (SELECT value FROM json_each(?))`,
 			articleID, db.JSONInt64s(topicIDs)); err != nil {
 			return fmt.Errorf("replace topic assignments for article %d: %w", articleID, err)
 		}
 		for _, assignment := range selected {
 			if _, err := tx.Exec(ctx,
-				`INSERT INTO article_topics (article_id, topic_id, confidence, assigned_at)
-				 VALUES (?, ?, ?, ?)
+				`INSERT INTO article_topics (article_id, topic_id, confidence, assigned_at, source)
+				 VALUES (?, ?, ?, ?, 'ai')
 				 ON CONFLICT (article_id, topic_id) DO UPDATE SET
-				     confidence = excluded.confidence,
-				     assigned_at = excluded.assigned_at`,
+				     confidence = CASE WHEN article_topics.source = 'rule' THEN article_topics.confidence ELSE excluded.confidence END,
+				     assigned_at = CASE WHEN article_topics.source = 'rule' THEN article_topics.assigned_at ELSE excluded.assigned_at END`,
 				articleID, assignment.TopicID, float32(assignment.Confidence), db.Now()); err != nil {
 				return fmt.Errorf("upsert topic assignment for article %d topic %q: %w", articleID, assignment.Slug, err)
 			}

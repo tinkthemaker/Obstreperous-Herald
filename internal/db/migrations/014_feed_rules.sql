@@ -18,3 +18,7 @@ CREATE TABLE feed_rules (
 );
 
 CREATE INDEX idx_feed_rules_lookup ON feed_rules (enabled, feed_id, priority, id);
+
+ALTER TABLE articles ADD COLUMN ai_excluded INTEGER NOT NULL DEFAULT 0
+	CONSTRAINT articles_ai_excluded_check CHECK (ai_excluded IN (0, 1));
+ALTER TABLE article_topics ADD COLUMN source TEXT NOT NULL DEFAULT 'ai';
