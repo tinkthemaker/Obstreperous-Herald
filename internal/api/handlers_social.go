@@ -121,6 +121,28 @@ func (h *handlers) connectFeedback(w http.ResponseWriter, r *http.Request) {
 	}{Source: source})
 }
 
+// connectDiscussions enables a public Hacker News or Lobsters backlink source.
+func (h *handlers) connectDiscussions(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !h.requireSocial(w) {
+		return
+	}
+	var body struct {
+		Platform string `json:"platform"`
+	}
+	if !decodeJSONBody(w, r, &body) {
+		return
+	}
+	source, err := h.social.ConnectDiscussions(r.Context(), body.Platform)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusCreated, struct {
+		Source model.SocialSource `json:"source"`
+	}{Source: source})
+}
+
 // updateSocialSource updates enabled state and display/polling preferences for a source.
 func (h *handlers) updateSocialSource(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")

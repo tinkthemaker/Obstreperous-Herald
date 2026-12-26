@@ -44,3 +44,23 @@ func (h *handlers) search(w http.ResponseWriter, r *http.Request) {
 	}
 	WriteJSON(w, http.StatusOK, response)
 }
+
+// askArchive answers a natural-language question over the archive using hybrid
+// search and quote-verified LLM claims.
+func (h *handlers) askArchive(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if h.ask == nil {
+		WriteError(w, http.StatusServiceUnavailable, "ask archive unavailable")
+		return
+	}
+	var req model.AskRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	resp, err := h.ask.Ask(r.Context(), req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, resp)
+}

@@ -929,3 +929,43 @@ type WebhookEventPayload struct {
 	OccurredAt string `json:"occurred_at"`
 	Data       any    `json:"data"`
 }
+
+// AskRequest is the request body for POST /api/search/ask.
+type AskRequest struct {
+	Question string `json:"question"`
+	Scope    string `json:"scope,omitempty"`
+	ScopeID  int64  `json:"scope_id,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
+}
+
+// AskEvidence is one verbatim quote backing a claim in an AskResponse.
+type AskEvidence struct {
+	ArticleID int64  `json:"article_id"`
+	Quote     string `json:"quote"`
+}
+
+// AskClaim is one quote-verified claim returned by Ask My Archive.
+type AskClaim struct {
+	Text     string        `json:"text"`
+	Evidence []AskEvidence `json:"evidence"`
+}
+
+// AskSource describes one article cited in an AskResponse.
+type AskSource struct {
+	ArticleID   int64     `json:"article_id"`
+	Title       string    `json:"title"`
+	URL         string    `json:"url"`
+	FeedTitle   string    `json:"feed_title"`
+	PublishedAt time.Time `json:"published_at"`
+}
+
+// AskResponse is returned by POST /api/search/ask.
+type AskResponse struct {
+	Question   string      `json:"question"`
+	Summary    string      `json:"summary"`
+	Claims     []AskClaim  `json:"claims"`
+	Sources    []AskSource `json:"sources"`
+	SearchMode string      `json:"search_mode"`
+	Model      string      `json:"model"`
+	Unverified bool        `json:"unverified"`
+}

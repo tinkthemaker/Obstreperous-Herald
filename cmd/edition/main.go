@@ -31,6 +31,7 @@ import (
 	"github.com/obra/edition/internal/feeds"
 	"github.com/obra/edition/internal/importer"
 	"github.com/obra/edition/internal/jobs"
+	"github.com/obra/edition/internal/mcp"
 	"github.com/obra/edition/internal/model"
 	"github.com/obra/edition/internal/service"
 	"github.com/obra/edition/internal/version"
@@ -95,6 +96,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return runPrune(args[1:], stdout, stderr)
 	case "backup":
 		return runBackup(args[1:], stdout, stderr)
+	case "mcp":
+		return runMCP(args[1:], stdout, stderr)
 	case "reset-password":
 		return runResetPassword(args[1:], stdout, stderr)
 	default:
@@ -836,6 +839,37 @@ func runEmbedBackfill(args []string, stdout, stderr io.Writer) int {
 	}
 
 	fmt.Fprintf(stdout, "Backfill complete: %d embedded in this run.\n", embedded)
+	return 0
+}
+
+// runMCP starts a zero-dependency JSON-RPC 2.0 MCP stdio server backed by an
+// Edition HTTP server. All logs go to stderr so stdout remains pure JSON-RPC.
+func runMCP(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	defaultURL := strings.TrimSpace(os.Getenv("EDITION_URL"))
+	if defaultURL == "" {
+		defaultURL = "http://127.0.0.1:8080"
+	}
+	baseURL := fs.String("url", defaultURL, "Edition server base URL")
+	token := fs.String("token", strings.TrimSpace(os.Getenv("EDITION_API_TOKEN")), "Edition Bearer API token")
+	if code, ok := parseFlags(fs, args, stderr); !ok {
+		return code
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "edition mcp: unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	srv := mcp.NewServer(mcp.Config{
+		BaseURL: *baseURL,
+		Token:   *token,
+		Version: version.String(),
+	})
+	if err := srv.Serve(ctx, cliStdin, stdout); err != nil && !errors.Is(err, context.Canceled) {
+		fmt.Fprintf(stderr, "edition mcp: %v\n", err)
+		return 1
+	}
 	return 0
 }
 

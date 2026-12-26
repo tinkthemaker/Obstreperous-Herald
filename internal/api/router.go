@@ -43,6 +43,7 @@ type RouterDeps struct {
 	Webhooks             *service.WebhookService
 	OutFeeds             *service.OutFeedService
 	Search               *service.SearchService
+	Ask                  *service.AskService
 	Tokens               *service.TokenService
 	Social               *service.SocialService
 	OIDC                 *OIDCLogin
@@ -76,6 +77,7 @@ type handlers struct {
 	webhooks             *service.WebhookService
 	outFeeds             *service.OutFeedService
 	searchService        *service.SearchService
+	ask                  *service.AskService
 	tokens               *service.TokenService
 	social               *service.SocialService
 }
@@ -115,6 +117,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 		webhooks:             deps.Webhooks,
 		outFeeds:             deps.OutFeeds,
 		searchService:        deps.Search,
+		ask:                  deps.Ask,
 		tokens:               deps.Tokens,
 		social:               deps.Social,
 	}
@@ -143,6 +146,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 	mux.Handle("GET /api/sync", auth.RequireAuth(http.HandlerFunc(h.syncSnapshot)))
 	mux.Handle("GET /api/stream", auth.RequireAuth(http.HandlerFunc(h.streamPage)))
 	mux.Handle("GET /api/search", auth.RequireAuth(http.HandlerFunc(h.search)))
+	mux.Handle("POST /api/search/ask", auth.RequireAuth(http.HandlerFunc(h.askArchive)))
 	mux.Handle("GET /api/articles/{id}", auth.RequireAuth(http.HandlerFunc(h.article)))
 	mux.Handle("POST /api/articles/{id}/read", auth.RequireAuth(http.HandlerFunc(h.articleRead)))
 	mux.Handle("POST /api/articles/{id}/save", auth.RequireAuth(http.HandlerFunc(h.articleSave)))
@@ -201,6 +205,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 	mux.Handle("POST /api/social/sources/bluesky", auth.RequireSession(http.HandlerFunc(h.connectBluesky)))
 	mux.Handle("POST /api/social/sources/jsonfeed", auth.RequireSession(http.HandlerFunc(h.connectJSONFeed)))
 	mux.Handle("POST /api/social/sources/feedback", auth.RequireSession(http.HandlerFunc(h.connectFeedback)))
+	mux.Handle("POST /api/social/sources/discussions", auth.RequireSession(http.HandlerFunc(h.connectDiscussions)))
 	mux.Handle("PATCH /api/social/sources/{id}", auth.RequireSession(http.HandlerFunc(h.updateSocialSource)))
 	mux.Handle("DELETE /api/social/sources/{id}", auth.RequireSession(http.HandlerFunc(h.disconnectSocialSource)))
 	mux.Handle("POST /api/social/sources/{id}/sync", auth.RequireSession(http.HandlerFunc(h.syncSocialSource)))

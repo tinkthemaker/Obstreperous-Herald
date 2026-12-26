@@ -113,6 +113,7 @@ type App struct {
 	Social           *service.SocialService
 	Retention        *service.RetentionService
 	Search           *service.SearchService
+	Ask              *service.AskService
 	Auth             *api.AuthManager
 	AuthService      *service.AuthService
 	Passkeys         *service.PasskeyService
@@ -277,10 +278,14 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 	blueskyConnector := social.NewBlueskyConnector(bskyOpts)
 	jsonFeedConnector := social.NewJSONFeedConnector(social.JSONFeedOptions{HTTPClient: bskyOpts.HTTPClient})
 	feedbackConnector := social.NewFeedbackConnector(social.JSONFeedOptions{HTTPClient: bskyOpts.HTTPClient})
+	hnConnector := social.NewHNConnector(social.DiscussionOptions{HTTPClient: bskyOpts.HTTPClient})
+	lobstersConnector := social.NewLobstersConnector(social.DiscussionOptions{HTTPClient: bskyOpts.HTTPClient})
 	socialService := service.NewSocialService(d, map[string]social.SocialConnector{
 		"bluesky":  blueskyConnector,
 		"jsonfeed": jsonFeedConnector,
 		"feedback": feedbackConnector,
+		"hn":       hnConnector,
+		"lobsters": lobstersConnector,
 	}, queue, aiReady).WithEmbedModel(cfg.EmbedModel)
 	socialClusterer := clustering.NewSocialClusterer(d, embedder, decider, promptService, clustering.SocialClusterConfig{
 		EmbedModel:   cfg.EmbedModel,
@@ -288,6 +293,11 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 	})
 	stream := service.NewStreamService(d).WithEditions(editionService).WithSocial(socialService)
 	searchService := service.NewSearchService(d, coverageEmbedder, cfg.EmbedModel, stream)
+	var askLLM model.TextGenerator
+	if aiReady {
+		askLLM = llm
+	}
+	askService := service.NewAskService(d, searchService, askLLM, cfg.LLMModel)
 	mutations := service.NewMutationService(d, ranker)
 	retentionService := service.NewRetentionService(d).WithSourceGroups(clusterer.SourceGroups())
 	feedService := service.NewFeedService(d, discoverer, poller, opml).
@@ -391,6 +401,7 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 		Webhooks:             webhookService,
 		OutFeeds:             outFeedService,
 		Search:               searchService,
+		Ask:                  askService,
 		Tokens:               tokenService,
 		Social:               socialService,
 		OIDC:                 oidcLogin,
@@ -426,6 +437,7 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 		Social:           socialService,
 		Retention:        retentionService,
 		Search:           searchService,
+		Ask:              askService,
 		Auth:             auth,
 		AuthService:      authService,
 		Passkeys:         passkeyService,
