@@ -576,6 +576,37 @@ func TestEnqueueDueSocialJobs(t *testing.T) {
 	if backlinkCount != 0 {
 		t.Errorf("backlink jobs when follows_only = %d, want 0", backlinkCount)
 	}
+
+	// Enabling both Bluesky and HN with follows_and_network enqueues separate per-platform backlink jobs.
+	if _, err := d.Exec(ctx, `UPDATE social_sources SET config_json = '{"voice_scope":"follows_and_network"}' WHERE id = ?`, src1); err != nil {
+		t.Fatalf("re-enable bluesky voice_scope: %v", err)
+	}
+	if _, err := d.Exec(ctx, `INSERT INTO social_sources (platform, account_id, handle, auth_mode, enabled, config_json) VALUES ('hn', 'hn-public', 'hn', 'public', 1, '{"voice_scope":"follows_and_network"}')`); err != nil {
+		t.Fatalf("insert hn social source: %v", err)
+	}
+	_, _ = d.Exec(ctx, `DELETE FROM jobs`)
+	if err := application.enqueueDueSocialJobs(ctx, now.Add(48*time.Hour)); err != nil {
+		t.Fatalf("enqueueDueSocialJobs multi-platform: %v", err)
+	}
+	multiRows, err := d.Query(ctx, `SELECT payload FROM jobs WHERE kind = ?`, service.JobKindSocialBacklink)
+	if err != nil {
+		t.Fatalf("query multi-platform backlink jobs: %v", err)
+	}
+	defer multiRows.Close()
+	seenPlats := map[string]int{}
+	for multiRows.Next() {
+		var payload string
+		_ = multiRows.Scan(&payload)
+		var p struct {
+			Platform string `json:"platform"`
+		}
+		if err := json.Unmarshal([]byte(payload), &p); err == nil {
+			seenPlats[p.Platform]++
+		}
+	}
+	if seenPlats["bluesky"] == 0 || seenPlats["hn"] == 0 {
+		t.Fatalf("expected backlink jobs for both bluesky and hn, got %v", seenPlats)
+	}
 }
 
 type appFeedbackTransport struct {

@@ -2406,3 +2406,94 @@ func TestSocialFeedbackReingestSkipsAlreadyEmbeddedPostAfterJobCleanup(t *testin
 		}
 	}
 }
+
+func TestGetVoicesEnrichesMultipleBacklinkConnectors(t *testing.T) {
+	d := db.NewTestDB(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+
+	feedID := insertID(t, d, `INSERT INTO feeds (kind, url, title) VALUES ('rss', 'https://news.example/rss', 'News') RETURNING id`)
+	artID := insertID(t, d, `INSERT INTO articles (feed_id, guid, url, canonical_url, title, content_text, published_at) VALUES (?, 'g1', 'https://news.example/story', 'https://news.example/story', 'Multi Source Story', 'Details about the release.', ?) RETURNING id`, feedID, db.FormatTime(now))
+
+	bskyConn := &fakeBacklinkConnector{
+		platform: "bluesky",
+		posts: []social.NormalizedPost{{
+			Platform:     "bluesky",
+			RemoteID:     "at://did:plc:b1/app.bsky.feed.post/1",
+			PostURL:      "https://bsky.app/profile/b1/post/1",
+			SourceKind:   "backlink",
+			Author:       social.NormalizedAccount{Platform: "bluesky", RemoteID: "did:plc:b1", Handle: "b1.bsky.social", DisplayName: "B1"},
+			Text:         "Great deep dive on the new release architecture and benchmarks.",
+			OutboundURLs: []social.ExtractedLink{{URL: "https://news.example/story"}},
+			LikeCount:    12,
+			PostedAt:     now,
+		}},
+		hits: 3,
+	}
+	hnConn := &fakeBacklinkConnector{
+		platform: "hn",
+		posts: []social.NormalizedPost{{
+			Platform:     "hn",
+			RemoteID:     "420001",
+			PostURL:      "https://news.ycombinator.com/item?id=420001",
+			SourceKind:   "backlink",
+			Author:       social.NormalizedAccount{Platform: "hn", RemoteID: "pg", Handle: "pg", DisplayName: "pg"},
+			Text:         "Multi Source Story",
+			OutboundURLs: []social.ExtractedLink{{URL: "https://news.example/story"}},
+			LikeCount:    88,
+			ReplyCount:   24,
+			PostedAt:     now,
+		}},
+		hits: 1,
+	}
+
+	execSeed(t, d, `INSERT INTO social_sources (platform, account_id, handle, auth_mode, enabled, config_json) VALUES ('bluesky', 'did:plc:bsky-src', 'me.bsky.social', 'app_password', 1, '{"voice_scope":"follows_and_network"}')`)
+	execSeed(t, d, `INSERT INTO social_sources (platform, account_id, handle, auth_mode, enabled, config_json) VALUES ('hn', 'hn-public', 'hn', 'public', 1, '{"voice_scope":"follows_and_network"}')`)
+
+	svc := service.NewSocialService(d, map[string]social.SocialConnector{
+		"bluesky": bskyConn,
+		"hn":      hnConn,
+	}, nil, false)
+	svc.WithClock(func() time.Time { return now })
+
+	summary, err := svc.GetVoices(ctx, "article", artID, true)
+	if err != nil {
+		t.Fatalf("GetVoices: %v", err)
+	}
+	if bskyConn.calls != 1 || hnConn.calls != 1 {
+		t.Fatalf("expected both connectors called once, got bluesky=%d hn=%d", bskyConn.calls, hnConn.calls)
+	}
+	if summary.TotalVoices != 4 {
+		t.Fatalf("expected TotalVoices=4 (sum of per-platform max), got %d", summary.TotalVoices)
+	}
+	seenPlat := map[string]bool{}
+	for _, v := range summary.InlineVoices {
+		seenPlat[v.Platform] = true
+	}
+	for _, v := range summary.AlsoVoices {
+		seenPlat[v.Platform] = true
+	}
+	if !seenPlat["bluesky"] || !seenPlat["hn"] {
+		t.Fatalf("expected voices from both bluesky and hn, got platforms=%v", seenPlat)
+	}
+}
+
+type fakeBacklinkConnector struct {
+	platform string
+	posts    []social.NormalizedPost
+	hits     int
+	calls    int
+}
+
+func (f *fakeBacklinkConnector) Platform() string             { return f.platform }
+func (f *fakeBacklinkConnector) Capabilities() social.Capabilities { return social.Capabilities{HasBacklinks: true} }
+func (f *fakeBacklinkConnector) SyncFollows(context.Context, social.SourceConfig) ([]social.NormalizedAccount, error) {
+	return nil, nil
+}
+func (f *fakeBacklinkConnector) PollTimeline(context.Context, social.SourceConfig, string, *time.Time) (social.TimelinePage, error) {
+	return social.TimelinePage{}, nil
+}
+func (f *fakeBacklinkConnector) SearchBacklinks(context.Context, social.SourceConfig, string, int) (social.BacklinkResult, error) {
+	f.calls++
+	return social.BacklinkResult{Posts: f.posts, HitsTotal: f.hits}, nil
+}

@@ -1118,7 +1118,12 @@ func isFollowedReply(ctx context.Context, q db.Querier, plat string, p social.No
 	return ok
 }
 
-func (s *SocialService) findBacklinkSource(ctx context.Context) (int64, string, bool, error) {
+type backlinkSource struct {
+	id       int64
+	platform string
+}
+
+func (s *SocialService) findBacklinkSources(ctx context.Context) ([]backlinkSource, bool, error) {
 	type srcRow struct {
 		id         int64
 		plat, json string
@@ -1128,13 +1133,13 @@ func (s *SocialService) findBacklinkSource(ctx context.Context) (int64, string, 
 		return x, r.Scan(&x.id, &x.plat, &x.json)
 	})
 	if err != nil {
-		return 0, "", false, err
+		return nil, false, err
 	}
 	if len(rows) == 0 {
-		return 0, "", true, nil
+		return nil, true, nil
 	}
-	var backlinkID int64
-	var backlinkPlat string
+	var sources []backlinkSource
+	seenPlat := make(map[string]bool)
 	var hasBacklinkSource, allowBacklinkNetwork, allowOtherNetwork bool
 	for _, r := range rows {
 		cfg, _ := mergeSocialConfig(r.json, nil, nil, nil, nil)
@@ -1144,8 +1149,9 @@ func (s *SocialService) findBacklinkSource(ctx context.Context) (int64, string, 
 			hasBacklinkSource = true
 			if cfg.VoiceScope == "follows_and_network" {
 				allowBacklinkNetwork = true
-				if backlinkID == 0 && hasConn && conn.Capabilities().HasBacklinks {
-					backlinkID, backlinkPlat = r.id, r.plat
+				if hasConn && conn.Capabilities().HasBacklinks && !seenPlat[r.plat] {
+					seenPlat[r.plat] = true
+					sources = append(sources, backlinkSource{id: r.id, platform: r.plat})
 				}
 			}
 		} else if cfg.VoiceScope == "follows_and_network" {
@@ -1153,38 +1159,30 @@ func (s *SocialService) findBacklinkSource(ctx context.Context) (int64, string, 
 		}
 	}
 	if hasBacklinkSource {
-		return backlinkID, backlinkPlat, allowBacklinkNetwork, nil
+		return sources, allowBacklinkNetwork, nil
 	}
-	return 0, "", allowOtherNetwork, nil
+	return nil, allowOtherNetwork, nil
 }
 
-func (s *SocialService) RunBacklinkFetch(ctx context.Context, canonicalURL string) error {
-	canonical := feeds.CanonicalizeURL(safePublicHTTPURL(canonicalURL))
-	if canonical == "" {
-		return ErrInvalidInput
-	}
-	sourceID, platform, _, err := s.findBacklinkSource(ctx)
-	if err != nil || sourceID == 0 {
-		return err
-	}
+func (s *SocialService) runBacklinkFetchOne(ctx context.Context, src backlinkSource, canonical string) error {
 	now := s.now()
 	var expiresAt time.Time
-	if s.db.QueryRow(ctx, `SELECT expires_at FROM social_backlink_cache WHERE platform = ? AND canonical_url = ?`, platform, canonical).
+	if s.db.QueryRow(ctx, `SELECT expires_at FROM social_backlink_cache WHERE platform = ? AND canonical_url = ?`, src.platform, canonical).
 		Scan(db.ScanTime(&expiresAt)) == nil && expiresAt.After(now) {
 		return nil
 	}
-	return s.runSourceConn(ctx, sourceID, func(conn social.SocialConnector, srcCfg social.SourceConfig, _ model.SocialSourceConfig, _ *time.Time) error {
+	return s.runSourceConn(ctx, src.id, func(conn social.SocialConnector, srcCfg social.SourceConfig, _ model.SocialSourceConfig, _ *time.Time) error {
 		res, err := conn.SearchBacklinks(ctx, srcCfg, canonical, 25)
 		nowStr := db.FormatTime(now)
 		if err != nil {
 			_, _ = s.db.Exec(ctx, `INSERT INTO social_backlink_cache (platform, canonical_url, hits_total, fetched_at, expires_at, last_error) VALUES (?, ?, 0, ?, ?, ?) ON CONFLICT (platform, canonical_url) DO UPDATE SET fetched_at = excluded.fetched_at, expires_at = excluded.expires_at, last_error = excluded.last_error`,
-				platform, canonical, nowStr, db.FormatTime(now.Add(10*time.Minute)), err.Error())
+				src.platform, canonical, nowStr, db.FormatTime(now.Add(10*time.Minute)), err.Error())
 			return err
 		}
-		if _, err := s.IngestPosts(ctx, sourceID, "backlink", res.Posts); err != nil {
+		if _, err := s.IngestPosts(ctx, src.id, "backlink", res.Posts); err != nil {
 			return err
 		}
-		if err := s.attachVariantBacklinks(ctx, platform, canonical, res.Posts, nowStr); err != nil {
+		if err := s.attachVariantBacklinks(ctx, src.platform, canonical, res.Posts, nowStr); err != nil {
 			return err
 		}
 		ttl := 45 * time.Minute
@@ -1193,9 +1191,48 @@ func (s *SocialService) RunBacklinkFetch(ctx context.Context, canonicalURL strin
 			ttl = 24 * time.Hour
 		}
 		_, err = s.db.Exec(ctx, `INSERT INTO social_backlink_cache (platform, canonical_url, hits_total, fetched_at, expires_at, last_error) VALUES (?, ?, ?, ?, ?, '') ON CONFLICT (platform, canonical_url) DO UPDATE SET hits_total = excluded.hits_total, fetched_at = excluded.fetched_at, expires_at = excluded.expires_at, last_error = ''`,
-			platform, canonical, res.HitsTotal, nowStr, db.FormatTime(now.Add(ttl)))
+			src.platform, canonical, res.HitsTotal, nowStr, db.FormatTime(now.Add(ttl)))
 		return err
 	})
+}
+
+func (s *SocialService) RunBacklinkFetch(ctx context.Context, canonicalURL string) error {
+	canonical := feeds.CanonicalizeURL(safePublicHTTPURL(canonicalURL))
+	if canonical == "" {
+		return ErrInvalidInput
+	}
+	sources, _, err := s.findBacklinkSources(ctx)
+	if err != nil || len(sources) == 0 {
+		return err
+	}
+	var errs []error
+	for _, src := range sources {
+		if err := s.runBacklinkFetchOne(ctx, src, canonical); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (s *SocialService) RunBacklinkFetchPlatform(ctx context.Context, canonicalURL, platform string) error {
+	plat := strings.TrimSpace(platform)
+	if plat == "" {
+		return s.RunBacklinkFetch(ctx, canonicalURL)
+	}
+	canonical := feeds.CanonicalizeURL(safePublicHTTPURL(canonicalURL))
+	if canonical == "" {
+		return ErrInvalidInput
+	}
+	sources, _, err := s.findBacklinkSources(ctx)
+	if err != nil {
+		return err
+	}
+	for _, src := range sources {
+		if src.platform == plat {
+			return s.runBacklinkFetchOne(ctx, src, canonical)
+		}
+	}
+	return nil
 }
 
 func (s *SocialService) attachVariantBacklinks(ctx context.Context, platform, canonical string, posts []social.NormalizedPost, nowStr string) error {
@@ -1255,9 +1292,9 @@ func scanVoiceRow(rows rowScanner) (voiceAttachmentRow, error) {
 	return r, err
 }
 
-func (s *SocialService) allowNetworkVoices(ctx context.Context) (int64, bool, error) {
-	backlinkSrcID, _, allowNetwork, err := s.findBacklinkSource(ctx)
-	return backlinkSrcID, allowNetwork, err
+func (s *SocialService) allowNetworkVoices(ctx context.Context) (bool, bool, error) {
+	sources, allowNetwork, err := s.findBacklinkSources(ctx)
+	return len(sources) > 0, allowNetwork, err
 }
 
 func (s *SocialService) GetVoices(ctx context.Context, kind string, id int64, refresh bool) (*model.StoryVoicesSummary, error) {
@@ -1271,7 +1308,7 @@ func (s *SocialService) GetVoices(ctx context.Context, kind string, id int64, re
 	} else if !exists {
 		return nil, ErrNotFound
 	}
-	backlinkSrcID, allowNetwork, err := s.allowNetworkVoices(ctx)
+	hasBacklinkSources, allowNetwork, err := s.allowNetworkVoices(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1279,7 +1316,7 @@ func (s *SocialService) GetVoices(ctx context.Context, kind string, id int64, re
 	if err != nil {
 		return nil, err
 	}
-	if allowNetwork && backlinkSrcID != 0 {
+	if allowNetwork && hasBacklinkSources {
 		for _, u := range urls {
 			if refresh {
 				_, _ = s.db.Exec(ctx, `DELETE FROM social_backlink_cache WHERE canonical_url = ?`, u)
@@ -1290,7 +1327,7 @@ func (s *SocialService) GetVoices(ctx context.Context, kind string, id int64, re
 	var hitsTotal int
 	var fetchedAt *time.Time
 	if allowNetwork && len(urls) > 0 {
-		_ = s.db.QueryRow(ctx, `SELECT COALESCE(MAX(hits_total), 0), MAX(fetched_at) FROM social_backlink_cache WHERE canonical_url IN (SELECT value FROM json_each(?))`,
+		_ = s.db.QueryRow(ctx, `SELECT COALESCE(SUM(max_hits), 0), MAX(last_fetched) FROM (SELECT MAX(hits_total) AS max_hits, MAX(fetched_at) AS last_fetched FROM social_backlink_cache WHERE canonical_url IN (SELECT value FROM json_each(?)) GROUP BY platform)`,
 			db.JSONStrings(urls)).Scan(&hitsTotal, db.ScanNullTime(&fetchedAt))
 	}
 	cond, args := `spa.article_id = ?`, []any{kind, id, id}

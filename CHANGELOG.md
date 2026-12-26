@@ -2,9 +2,12 @@
 
 All notable user-facing changes to Edition are documented here. **Settings -> Releases** renders these release notes directly from this file, including offline.
 
-## 2026-12-26: Independent-Source Ranking, Wall-Clock Schedules, AI Usage Ledger, Online Backup, Rules, Feed Health, Webhooks, Atom Outfeeds, and Markdown Export
+## 2026-12-26: Independent-Source Ranking, Schedules, AI Usage Ledger, Backup, Rules, Feed Health, Webhooks, Outfeeds, Ask, MCP, and HN/Lobsters
 
 ### Added
+- **Ask My Archive (`POST /api/search/ask`):** Combines hybrid archive search with strict verbatim quote verification (reusing **Compare facts** quote checking) and drops any claim whose quotes are not present in the retrieved articles.
+- **Built-in MCP stdio server (`edition mcp`):** Exposes `edition_latest`, `edition_search`, `edition_ask`, `edition_stream`, `edition_article`, `edition_compare`, and `edition_save_url` over JSON-RPC 2.0 stdio with zero external dependencies.
+- **Hacker News and Lobsters discussion connectors:** Public backlink connectors (`POST /api/social/sources/discussions` with `platform: "hn" | "lobsters"`) plug directly into Edition's **Articles & social** drawer with canonical URL matching.
 - **Outbound signed webhooks:** Migration `015_webhooks.sql` adds encrypted-secret HMAC-SHA256 webhooks (`X-Edition-Signature: sha256=...`) delivered through the SSRF-safe HTTP client and durable job queue (`edition.generated`, `story.breaking`, `topic.matched`, `article.saved`, `feed.failing`). Manage via session-authenticated `/api/webhooks` and `POST /api/webhooks/{id}/test`.
 - **Saved-to-Markdown export:** `GET /api/saved/{id}/markdown` exports a saved article with valid YAML frontmatter, personal notes, topics, and clean readable body text.
 - **Outbound Atom 1.0 feeds:** Authenticated `/feeds/out/editions.xml`, `/feeds/out/saved.xml`, and `/feeds/out/topic/{slug}.xml` expose Edition's digests, bookmarks, and topic streams as standards-compliant Atom feeds.
