@@ -206,7 +206,7 @@ func (r *Ranker) loadTargets(ctx context.Context) ([]rankArticleState, error) {
 
 func (r *Ranker) loadClusterContext(ctx context.Context, articleIDs []int64) (map[int64]int64, map[int64]int, error) {
 	rows, err := r.db.Query(ctx, `
-		SELECT sca.article_id, sca.cluster_id, sc.distinct_feed_count
+		SELECT sca.article_id, sca.cluster_id, COALESCE(NULLIF(sc.independent_source_count, 0), sc.distinct_feed_count)
 		FROM story_cluster_articles sca
 		JOIN story_clusters sc ON sc.id = sca.cluster_id
 		WHERE sca.article_id IN (SELECT value FROM json_each(?))`, db.JSONInt64s(articleIDs))

@@ -93,6 +93,8 @@ func runCLI(args []string, stdout, stderr io.Writer) int {
 		return runRetryJobs(args[1:], stdout, stderr)
 	case "prune":
 		return runPrune(args[1:], stdout, stderr)
+	case "backup":
+		return runBackup(args[1:], stdout, stderr)
 	case "reset-password":
 		return runResetPassword(args[1:], stdout, stderr)
 	default:
@@ -520,7 +522,7 @@ func runClusterEval(args []string, stdout, stderr io.Writer) int {
 	}
 	defer d.Close()
 
-	clients := app.NewAIClients(cfg, nil)
+	clients, _ := app.NewAIClientsWithDB(cfg, d, nil)
 	summary, err := clustering.RunClusterEval(ctx, d, clients.Embedder, clients.Decider, clients.LLM, clustering.EvalOptions{
 		Days:          *days,
 		EmbedModels:   normalizeEmbedModels(cfg, splitCSV(*embedModels)),
@@ -810,7 +812,8 @@ func runEmbedBackfill(args []string, stdout, stderr io.Writer) int {
 	}
 	defer d.Close()
 
-	embedder := clustering.NewArticleEmbedder(d, app.NewAIClients(cfg, nil).Embedder, jobs.NewQueue(d), cfg.EmbedModel)
+	clients, _ := app.NewAIClientsWithDB(cfg, d, nil)
+	embedder := clustering.NewArticleEmbedder(d, clients.Embedder, jobs.NewQueue(d), cfg.EmbedModel)
 
 	embedded := 0
 	for *limit == 0 || embedded < *limit {
@@ -833,6 +836,65 @@ func runEmbedBackfill(args []string, stdout, stderr io.Writer) int {
 	}
 
 	fmt.Fprintf(stdout, "Backfill complete: %d embedded in this run.\n", embedded)
+	return 0
+}
+
+// runBackup writes a compacted, online SQLite snapshot via VACUUM INTO.
+func runBackup(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
+	overwrite := fs.Bool("overwrite", false, "replace an existing file at the destination path")
+	asJSON := fs.Bool("json", false, "print the result as JSON")
+	if code, ok := parseFlags(fs, args, stderr); !ok {
+		return code
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(stderr, "edition backup: usage: edition backup [--overwrite] [--json] <dest-path>")
+		return 2
+	}
+	dest := fs.Arg(0)
+
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(stderr, "edition backup: load config: %v\n", err)
+		return 1
+	}
+	if cfg.DatabasePath != ":memory:" && !strings.HasPrefix(cfg.DatabasePath, "file:") {
+		info, err := os.Stat(cfg.DatabasePath)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(stderr, "edition backup: source database %q does not exist\n", cfg.DatabasePath)
+				return 1
+			}
+			fmt.Fprintf(stderr, "edition backup: stat source database %q: %v\n", cfg.DatabasePath, err)
+			return 1
+		}
+		if info.IsDir() {
+			fmt.Fprintf(stderr, "edition backup: source database %q is a directory\n", cfg.DatabasePath)
+			return 1
+		}
+	}
+	ctx := context.Background()
+	d, err := db.Open(ctx, cfg.DatabasePath)
+	if err != nil {
+		fmt.Fprintf(stderr, "edition backup: %v\n", err)
+		return 1
+	}
+	defer d.Close()
+
+	size, err := d.BackupTo(ctx, dest, *overwrite)
+	if err != nil {
+		fmt.Fprintf(stderr, "edition backup: %v\n", err)
+		return 1
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		if err := enc.Encode(map[string]any{"path": dest, "bytes": size}); err != nil {
+			fmt.Fprintf(stderr, "edition backup: encode output: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+	fmt.Fprintf(stdout, "Backup written to %s (%d bytes).\n", dest, size)
 	return 0
 }
 

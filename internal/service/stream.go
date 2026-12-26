@@ -539,6 +539,13 @@ func streamCandidateLimit(offset, limit int) int {
 	return rows
 }
 
+func corroborationCount(item model.StreamItem) int {
+	if item.IndependentSourceCount != nil && *item.IndependentSourceCount > 0 {
+		return *item.IndependentSourceCount
+	}
+	return item.DistinctFeedCount
+}
+
 // rankScore clamps affinity to [-1, 1] and combines it with recency, feed
 // diversity, and followed social sharers. Articles always pass
 // distinctFeedCount 1.
@@ -580,7 +587,7 @@ func (s *StreamService) scoreStreamEntries(ctx context.Context, entries []stream
 	}
 	now := time.Now().UTC()
 	for i := range entries {
-		entries[i].item.RankScore = rankScore(entries[i].item.AffinityScore, entries[i].publishedAt, entries[i].item.DistinctFeedCount, counts[fmt.Sprintf("%s:%d", entries[i].item.Kind, entries[i].item.ID)], now)
+		entries[i].item.RankScore = rankScore(entries[i].item.AffinityScore, entries[i].publishedAt, corroborationCount(entries[i].item), counts[fmt.Sprintf("%s:%d", entries[i].item.Kind, entries[i].item.ID)], now)
 	}
 	return nil
 }

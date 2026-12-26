@@ -106,6 +106,7 @@ type App struct {
 	Editions         *service.EditionService
 	Coverage         *service.CoverageService
 	PromptService    *service.PromptService
+	AIUsage          *service.AIUsageService
 	Comparisons      *service.ComparisonService
 	Social           *service.SocialService
 	Retention        *service.RetentionService
@@ -198,7 +199,7 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 	if o.baseURL != "" {
 		cfg = withLunaRouteBaseURL(cfg, o.baseURL)
 	}
-	aiClients := NewAIClients(cfg, o.httpClient)
+	aiClients, aiUsage := NewAIClientsWithDB(cfg, d, o.httpClient)
 
 	embedder := o.embedder
 	if embedder == nil {
@@ -234,7 +235,8 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 	overviewer := clustering.NewOverviewGenerator(d, llm, cfg.LLMModel, sanitizeHTML).
 		WithPromptResolver(promptService)
 	editionGenerator := clustering.NewEditionGenerator(d, llm, cfg.LLMModel, cfg.Timezone, sanitizeHTML).
-		WithPromptResolver(promptService)
+		WithPromptResolver(promptService).
+		WithMaxTopicWorkers(cfg.LLMConcurrency)
 	topics := clustering.NewTopicManager(d, decider, llm, clustering.TopicConfig{
 		EmbedModel:      cfg.EmbedModel,
 		DeciderModel:    cfg.DeciderModel,
@@ -372,6 +374,8 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 		Comparisons:          comparisonService,
 		Prompts:              promptService,
 		AISettings:           service.NewAISettingsService(d),
+		AIUsage:              aiUsage,
+		AIDailyTokenBudget:   cfg.AIDailyTokenBudget,
 		Saved:                savedService,
 		Search:               searchService,
 		Tokens:               tokenService,
@@ -402,6 +406,7 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 		Editions:         editionService,
 		Coverage:         coverageService,
 		PromptService:    promptService,
+		AIUsage:          aiUsage,
 		Comparisons:      comparisonService,
 		Social:           socialService,
 		Retention:        retentionService,
@@ -645,6 +650,19 @@ func (a *App) registerHandlers() {
 		return nil
 	})
 
+	a.registerAIHandler(jobs.KindWeeklyEditionGenerate, func(ctx context.Context, _ []byte) error {
+		edition, err := a.EditionGenerator.GenerateWeeklyEdition(ctx, time.Now().UTC())
+		if err != nil {
+			if editionEmptyContent(err) {
+				slog.Info("weekly edition generation skipped: no fresh stories", "reason", err)
+				return nil
+			}
+			return fmt.Errorf("generate weekly edition: %w", err)
+		}
+		slog.Info("weekly edition generated", "edition_id", edition.ID, "title", edition.Title)
+		return nil
+	})
+
 	a.Queue.Register(service.JobKindSocialFollowsSync, func(ctx context.Context, payload []byte) error {
 		var p socialSourcePayload
 		if err := decodeJobPayload(payload, &p); err != nil {
@@ -756,6 +774,7 @@ var AIJobKinds = []string{
 	jobs.KindTopicDiscover,
 	jobs.KindTopicBackfill,
 	jobs.KindEditionGenerate,
+	jobs.KindWeeklyEditionGenerate,
 	service.JobKindSocialEmbedPost,
 	service.JobKindSocialClusterPost,
 }
@@ -877,6 +896,14 @@ func (a *App) RunServer(ctx context.Context) error {
 			defer wg.Done()
 			a.runEditionScheduler(ctx)
 		}()
+
+		if a.Cfg.WeeklySchedule != nil {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				a.runWeeklyEditionScheduler(ctx, *a.Cfg.WeeklySchedule)
+			}()
+		}
 
 		if a.Cfg.EmbedBackfill {
 			wg.Add(1)
@@ -1230,10 +1257,45 @@ func (a *App) enqueueTopicDiscovery(ctx context.Context, dedupeKey string) error
 }
 
 // runEditionScheduler enqueues the first edition at startup when the archive
-// has material, then checks every six hours for articles newer than the latest
-// edition.
+// has material, then triggers on the configured wall-clock EDITION_SCHEDULE
+// (or every six hours when unset).
 func (a *App) runEditionScheduler(ctx context.Context) {
 	a.maybeGenerateInitialEdition(ctx)
+
+	if len(a.Cfg.EditionSchedule) > 0 {
+		loc, err := time.LoadLocation(a.Cfg.Timezone)
+		if err != nil {
+			loc = time.UTC
+		}
+		for {
+			next := NextScheduledSlot(time.Now(), loc, a.Cfg.EditionSchedule)
+			wait := time.Until(next)
+			if wait < 0 {
+				wait = 0
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+				hasNew, err := a.EditionGenerator.HasNewArticlesSinceLatest(ctx)
+				if err != nil {
+					if ctx.Err() == nil {
+						slog.Error("check for new edition material", "error", err)
+					}
+					continue
+				}
+				if !hasNew {
+					continue
+				}
+				dedupe := fmt.Sprintf("edition_generate:%s", next.In(loc).Format("2006-01-02-15-04"))
+				if err := a.enqueueEditionGenerationWithKey(ctx, dedupe); err != nil && ctx.Err() == nil {
+					slog.Error("enqueue scheduled edition generation", "error", err)
+				}
+			}
+		}
+	}
 
 	ticker := time.NewTicker(editionSchedulerInterval)
 	defer ticker.Stop()
@@ -1254,6 +1316,49 @@ func (a *App) runEditionScheduler(ctx context.Context) {
 			}
 			if err := a.enqueueEditionGeneration(ctx, time.Now()); err != nil && ctx.Err() == nil {
 				slog.Error("enqueue periodic edition generation", "error", err)
+			}
+		}
+	}
+}
+
+func (a *App) runWeeklyEditionScheduler(ctx context.Context, sched config.WeeklySchedule) {
+	loc, err := time.LoadLocation(a.Cfg.Timezone)
+	if err != nil {
+		loc = time.UTC
+	}
+	for {
+		next := NextWeeklySlot(time.Now(), loc, sched)
+		wait := time.Until(next)
+		if wait < 0 {
+			wait = 0
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+			now := time.Now()
+			hasNew, err := a.EditionGenerator.HasNewArticlesForWeekly(ctx, now)
+			if err != nil {
+				if ctx.Err() == nil {
+					slog.Error("check for weekly edition material", "error", err)
+				}
+				continue
+			}
+			if !hasNew {
+				continue
+			}
+			if unfinished, err := a.hasUnfinishedJob(ctx, jobs.KindWeeklyEditionGenerate); err != nil || unfinished {
+				if err != nil && ctx.Err() == nil {
+					slog.Error("check unfinished weekly edition job", "error", err)
+				}
+				continue
+			}
+			year, week := next.In(loc).ISOWeek()
+			dedupe := fmt.Sprintf("weekly_edition_generate:%04d-W%02d", year, week)
+			if err := a.Queue.EnqueueOnce(ctx, jobs.KindWeeklyEditionGenerate, dedupe, struct{}{}); err != nil && ctx.Err() == nil {
+				slog.Error("enqueue weekly edition generation", "error", err)
 			}
 		}
 	}
@@ -1291,12 +1396,15 @@ func (a *App) maybeGenerateInitialEdition(ctx context.Context) {
 // bucket so scheduled checks cannot stack up. It does nothing while an earlier
 // job is still waiting or running.
 func (a *App) enqueueEditionGeneration(ctx context.Context, now time.Time) error {
+	bucket := now.UTC().Unix() / int64(editionDedupeWindow/time.Second)
+	return a.enqueueEditionGenerationWithKey(ctx, fmt.Sprintf("edition_generate:%d", bucket))
+}
+
+func (a *App) enqueueEditionGenerationWithKey(ctx context.Context, dedupeKey string) error {
 	if unfinished, err := a.hasUnfinishedJob(ctx, jobs.KindEditionGenerate); err != nil || unfinished {
 		return err
 	}
-	bucket := now.UTC().Unix() / int64(editionDedupeWindow/time.Second)
-	return a.Queue.EnqueueOnce(ctx, jobs.KindEditionGenerate,
-		fmt.Sprintf("edition_generate:%d", bucket), struct{}{})
+	return a.Queue.EnqueueOnce(ctx, jobs.KindEditionGenerate, dedupeKey, struct{}{})
 }
 
 // runEmbedBackfill embeds the historical archive in the background while

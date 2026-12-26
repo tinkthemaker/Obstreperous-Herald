@@ -762,6 +762,10 @@ type MeteredTextGenerator interface {
 // not fit the model's context window.
 var ErrInputTooLong = errors.New("input too long for the model")
 
+// ErrBudgetExceeded marks a request skipped because the configured daily AI
+// token budget has been reached.
+var ErrBudgetExceeded = errors.New("ai daily token budget exceeded")
+
 // JobEnqueuer adds durable jobs to the Postgres queue.
 type JobEnqueuer interface {
 	Enqueue(ctx context.Context, kind string, dedupeKey string, payload any) error
@@ -789,4 +793,40 @@ const MaxOPMLBytes = 2 << 20
 type OPMLCodec interface {
 	ImportOPML(ctx context.Context, r io.Reader) (int, error)
 	ExportOPML(ctx context.Context, w io.Writer) error
+}
+
+// AIUsageTotals aggregates AI request, error, token, and latency metrics.
+type AIUsageTotals struct {
+	Requests       int64 `json:"requests"`
+	Errors         int64 `json:"errors"`
+	HTTP402        int64 `json:"http_402"`
+	HTTP429        int64 `json:"http_429"`
+	InputTokens    int64 `json:"input_tokens"`
+	OutputTokens   int64 `json:"output_tokens"`
+	TotalLatencyMs int64 `json:"total_latency_ms"`
+}
+
+// AIUsageRow is one daily aggregate row grouped by role, provider, and model.
+type AIUsageRow struct {
+	Day      string `json:"day"`
+	Role     string `json:"role"`
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
+	AIUsageTotals
+}
+
+// AIUsageRoleSummary aggregates AI usage across the queried window per role.
+type AIUsageRoleSummary struct {
+	Role string `json:"role"`
+	AIUsageTotals
+}
+
+// AIUsageResponse is returned by GET /api/stats/ai.
+type AIUsageResponse struct {
+	Days             int                  `json:"days"`
+	DailyTokenBudget int64                `json:"daily_token_budget"`
+	TodayTokens      int64                `json:"today_tokens"`
+	Totals           AIUsageTotals        `json:"totals"`
+	ByRole           []AIUsageRoleSummary `json:"by_role"`
+	Daily            []AIUsageRow         `json:"daily"`
 }

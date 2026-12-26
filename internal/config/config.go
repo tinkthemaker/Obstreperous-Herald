@@ -8,7 +8,21 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
+
+// ScheduleTime is a wall-clock hour and minute in the configured timezone.
+type ScheduleTime struct {
+	Hour   int
+	Minute int
+}
+
+// WeeklySchedule is a single weekly wall-clock slot in the configured timezone.
+type WeeklySchedule struct {
+	Weekday time.Weekday
+	Hour    int
+	Minute  int
+}
 
 // Config holds Edition's runtime configuration.
 type Config struct {
@@ -44,6 +58,10 @@ type Config struct {
 	UnreadRetentionDays  int
 	SocialRetentionDays  int
 	RetentionVacuum      bool
+	EditionSchedule      []ScheduleTime
+	WeeklySchedule       *WeeklySchedule
+	LLMConcurrency       int
+	AIDailyTokenBudget   int64
 }
 
 // RetentionEnabled reports whether any automatic retention limit is set.
@@ -283,6 +301,28 @@ func Load() (Config, error) {
 	}
 	if cfg.RetentionVacuum, err = boolEnv("EDITION_RETENTION_VACUUM", false); err != nil {
 		return Config{}, err
+	}
+	if cfg.EditionSchedule, err = parseEditionSchedule(os.Getenv("EDITION_SCHEDULE")); err != nil {
+		return Config{}, err
+	}
+	if cfg.WeeklySchedule, err = parseWeeklySchedule(os.Getenv("EDITION_WEEKLY_SCHEDULE")); err != nil {
+		return Config{}, err
+	}
+	if cfg.LLMConcurrency, err = intEnv("EDITION_LLM_CONCURRENCY", 0); err != nil {
+		return Config{}, err
+	}
+	if cfg.LLMConcurrency < 0 {
+		return Config{}, fmt.Errorf("EDITION_LLM_CONCURRENCY: must not be negative")
+	}
+	if rawBudget := strings.TrimSpace(os.Getenv("EDITION_AI_DAILY_TOKEN_BUDGET")); rawBudget != "" {
+		budget, err := strconv.ParseInt(rawBudget, 10, 64)
+		if err != nil {
+			return Config{}, fmt.Errorf("EDITION_AI_DAILY_TOKEN_BUDGET: invalid integer %q", rawBudget)
+		}
+		if budget < 0 {
+			return Config{}, fmt.Errorf("EDITION_AI_DAILY_TOKEN_BUDGET: must not be negative")
+		}
+		cfg.AIDailyTokenBudget = budget
 	}
 	if cfg.OIDC, err = loadOIDC(cfg.PublicURL); err != nil {
 		return Config{}, err

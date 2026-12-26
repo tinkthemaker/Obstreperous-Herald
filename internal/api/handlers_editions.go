@@ -9,7 +9,7 @@ func (h *handlers) listEditions(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusNotImplemented, "editions unavailable")
 		return
 	}
-	editions, err := h.editions.ListEditions(r.Context(), 0)
+	editions, err := h.editions.ListEditionsByCadence(r.Context(), r.URL.Query().Get("cadence"), 0)
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -26,7 +26,7 @@ func (h *handlers) latestEdition(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusNotImplemented, "editions unavailable")
 		return
 	}
-	latest, err := h.editions.GetLatest(r.Context())
+	latest, err := h.editions.GetLatestByCadence(r.Context(), r.URL.Query().Get("cadence"))
 	if err != nil {
 		writeServiceError(w, err)
 		return
@@ -60,7 +60,7 @@ func (h *handlers) refreshEdition(w http.ResponseWriter, r *http.Request) {
 		WriteError(w, http.StatusNotImplemented, "editions unavailable")
 		return
 	}
-	status, err := h.editions.RequestRefresh(r.Context())
+	status, err := h.editions.RequestRefreshByCadence(r.Context(), r.URL.Query().Get("cadence"))
 	if err != nil {
 		writeServiceError(w, err)
 		return

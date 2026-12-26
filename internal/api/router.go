@@ -36,6 +36,8 @@ type RouterDeps struct {
 	Comparisons          *service.ComparisonService
 	Prompts              *service.PromptService
 	AISettings           *service.AISettingsService
+	AIUsage              *service.AIUsageService
+	AIDailyTokenBudget   int64
 	Saved                *service.SavedService
 	Search               *service.SearchService
 	Tokens               *service.TokenService
@@ -64,6 +66,8 @@ type handlers struct {
 	comparisons          *service.ComparisonService
 	prompts              *service.PromptService
 	aiSettings           *service.AISettingsService
+	aiUsage              *service.AIUsageService
+	aiDailyTokenBudget   int64
 	saved                *service.SavedService
 	searchService        *service.SearchService
 	tokens               *service.TokenService
@@ -98,6 +102,8 @@ func NewRouter(deps RouterDeps) http.Handler {
 		comparisons:          deps.Comparisons,
 		prompts:              deps.Prompts,
 		aiSettings:           deps.AISettings,
+		aiUsage:              deps.AIUsage,
+		aiDailyTokenBudget:   deps.AIDailyTokenBudget,
 		saved:                deps.Saved,
 		searchService:        deps.Search,
 		tokens:               deps.Tokens,
@@ -157,6 +163,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 	mux.Handle("GET /api/articles/{id}/previous-coverage", auth.RequireAuth(http.HandlerFunc(h.articlePreviousCoverage)))
 	mux.Handle("GET /api/settings/ai", auth.RequireAuth(http.HandlerFunc(h.getAISettings)))
 	mux.Handle("PUT /api/settings/ai", auth.RequireAuth(http.HandlerFunc(h.updateAISettings)))
+	mux.Handle("GET /api/stats/ai", auth.RequireAuth(http.HandlerFunc(h.aiUsageStats)))
 	mux.Handle("GET /api/settings/prompts", auth.RequireAuth(http.HandlerFunc(h.listPrompts)))
 	mux.Handle("PUT /api/settings/prompts/{key}", auth.RequireAuth(http.HandlerFunc(h.updatePrompt)))
 	mux.Handle("DELETE /api/settings/prompts/{key}", auth.RequireAuth(http.HandlerFunc(h.resetPrompt)))

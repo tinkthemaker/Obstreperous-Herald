@@ -2,6 +2,16 @@
 
 All notable user-facing changes to Edition are documented here. **Settings -> Releases** renders these release notes directly from this file, including offline.
 
+## 2026-12-26: Independent-Source Ranking, Wall-Clock Schedules, AI Usage Ledger, and Online Backup
+
+### Added
+- **Wall-clock edition schedules and weekly cadence:** Configure `EDITION_SCHEDULE` (comma-separated `HH:MM` in `EDITION_TIMEZONE`) for predictable daily editions, `EDITION_WEEKLY_SCHEDULE` (for example `sun 08:00`) for a 7-day weekly digest (`?cadence=weekly` on `/api/editions`, `/api/editions/latest`, and `/api/editions/refresh`), and `EDITION_LLM_CONCURRENCY` to cap concurrent topic brief and LLM calls.
+- **AI usage ledger and daily token budget guard:** Added `ai_usage_daily` telemetry recording per-role, provider, and model requests, errors, HTTP `402`/`429` counts, input/output tokens, and latency, exposed via `GET /api/stats/ai`. Setting `EDITION_AI_DAILY_TOKEN_BUDGET` pauses further AI requests as transient retries once today's UTC token budget is reached.
+- **`edition backup`:** Added atomic online SQLite backups via `VACUUM INTO` (`edition backup [--overwrite] [--json] <dest-path>`).
+
+### Changed
+- **Independent-source ranking:** Ranked streams, Front Page candidate selection, and offline PWA ranking now corroborate story clusters by `independent_source_count`, falling back to `distinct_feed_count` until counted.
+
 ## 2026-12-23: Clearer Comparison Errors
 
 ### Fixed

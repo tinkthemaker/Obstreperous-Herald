@@ -199,7 +199,7 @@ func TestOllamaRoleClientsAreLowConcurrency(t *testing.T) {
 	defer srv.Close()
 	defer releaseAll()
 
-	client := newRoleClient(config.AIEndpoint{Provider: config.ProviderOllama, BaseURL: srv.URL + "/v1"}, srv.Client())
+	client := newRoleClient("embed", config.AIEndpoint{Provider: config.ProviderOllama, BaseURL: srv.URL + "/v1"}, 0, srv.Client(), nil, nil)
 	var wg sync.WaitGroup
 	for i := 0; i < 5; i++ {
 		wg.Add(1)

@@ -53,12 +53,13 @@ const editionActiveTopicExistsSQL = `EXISTS (
 // briefs, filtering every cited article against the exact inputs supplied to
 // the language model.
 type EditionGenerator struct {
-	db           *db.DB
-	llm          model.TextGenerator
-	modelName    string
-	timezone     string
-	sanitizeHTML func(string) string
-	prompts      model.PromptResolver
+	db              *db.DB
+	llm             model.TextGenerator
+	modelName       string
+	timezone        string
+	maxTopicWorkers int
+	sanitizeHTML    func(string) string
+	prompts         model.PromptResolver
 }
 
 // NewEditionGenerator returns a generator. A nil sanitizer installs the same
@@ -86,6 +87,13 @@ func NewEditionGenerator(d *db.DB, llm model.TextGenerator, modelName, timezone 
 // When it is nil the built-in default instructions are used.
 func (g *EditionGenerator) WithPromptResolver(prompts model.PromptResolver) *EditionGenerator {
 	g.prompts = prompts
+	return g
+}
+
+// WithMaxTopicWorkers caps concurrent topic brief requests during edition
+// generation. Values <= 0 keep the default (6).
+func (g *EditionGenerator) WithMaxTopicWorkers(n int) *EditionGenerator {
+	g.maxTopicWorkers = n
 	return g
 }
 
@@ -179,7 +187,12 @@ func (g *EditionGenerator) GenerateEdition(ctx context.Context, now time.Time) (
 
 	summaryMD, summaryHTML, err := g.generateBlurb(ctx, briefs, periodStart, periodEnd)
 	if err != nil {
-		return nil, err
+		if errors.Is(err, model.ErrBudgetExceeded) {
+			slog.Warn("edition overview skipped due to daily AI token budget; publishing completed briefs", "error", err)
+			summaryMD, summaryHTML = fallbackEditionSummary(briefs, g.sanitizeHTML)
+		} else {
+			return nil, err
+		}
 	}
 
 	return g.persistEdition(ctx, model.Edition{
@@ -194,6 +207,85 @@ func (g *EditionGenerator) GenerateEdition(ctx context.Context, now time.Time) (
 		SummaryHTML: summaryHTML,
 		TopicBriefs: briefs,
 	})
+}
+
+// GenerateWeeklyEdition builds and persists a weekly digest covering the
+// trailing seven days ending at now.
+func (g *EditionGenerator) GenerateWeeklyEdition(ctx context.Context, now time.Time) (*model.Edition, error) {
+	periodEnd := now.UTC()
+	periodStart := periodEnd.Add(-7 * 24 * time.Hour)
+
+	topics, err := g.loadEditionTopics(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(topics) == 0 {
+		return nil, fmt.Errorf("%w: no active non-dimmed topics", ErrEditionEmpty)
+	}
+
+	included := make([]editionTopic, 0, len(topics))
+	storiesByTopic := make(map[int64][]editionStory, len(topics))
+	widenedByTopic := make(map[int64]bool, len(topics))
+	for _, topic := range topics {
+		stories, widened, err := g.loadTopicStories(ctx, topic.ID, periodStart, periodEnd, periodEnd)
+		if err != nil {
+			return nil, err
+		}
+		if len(stories) == 0 {
+			continue
+		}
+		included = append(included, topic)
+		storiesByTopic[topic.ID] = stories
+		widenedByTopic[topic.ID] = widened
+	}
+	if len(included) == 0 {
+		return nil, fmt.Errorf("%w: no stories for active topics in the last seven days", ErrEditionEmpty)
+	}
+
+	briefs, sourceArticleCount, err := g.generateTopicBriefs(ctx, included, storiesByTopic, widenedByTopic, periodStart, periodEnd)
+	if err != nil {
+		return nil, err
+	}
+
+	summaryMD, summaryHTML, err := g.generateBlurb(ctx, briefs, periodStart, periodEnd)
+	if err != nil {
+		if errors.Is(err, model.ErrBudgetExceeded) {
+			slog.Warn("weekly edition overview skipped due to daily AI token budget; publishing completed briefs", "error", err)
+			summaryMD, summaryHTML = fallbackEditionSummary(briefs, g.sanitizeHTML)
+		} else {
+			return nil, err
+		}
+	}
+
+	return g.persistEdition(ctx, model.Edition{
+		EditionSummary: model.EditionSummary{
+			Cadence:            "weekly",
+			Title:              weeklyEditionTitle(periodStart, periodEnd, g.timezone),
+			PeriodStart:        periodStart,
+			PeriodEnd:          periodEnd,
+			SourceArticleCount: sourceArticleCount,
+		},
+		SummaryMD:   summaryMD,
+		SummaryHTML: summaryHTML,
+		TopicBriefs: briefs,
+	})
+}
+
+// HasNewArticlesForWeekly reports whether the trailing seven days contain
+// subscribed non-manual articles plus at least one active non-dimmed topic.
+func (g *EditionGenerator) HasNewArticlesForWeekly(ctx context.Context, now time.Time) (bool, error) {
+	cutoff := now.UTC().Add(-7 * 24 * time.Hour)
+	var hasNew bool
+	if err := g.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM articles a
+			JOIN feeds f ON f.id = a.feed_id
+			WHERE a.published_at >= ? AND f.kind != 'manual' AND f.unsubscribed_at IS NULL
+		) AND `+editionActiveTopicExistsSQL, db.FormatTime(cutoff)).Scan(&hasNew); err != nil {
+		return false, fmt.Errorf("check for weekly edition articles: %w", err)
+	}
+	return hasNew, nil
 }
 
 // HasNewArticlesSinceLatest reports whether an edition would have fresh
@@ -373,7 +465,7 @@ func (g *EditionGenerator) loadTopicStoriesInWindow(ctx context.Context, topicID
 
 	clusterRows, err := g.db.Query(ctx, `
 		SELECT sc.id, sc.headline, sc.last_published_at, COALESCE(sc.overview_md, ''),
-			sc.distinct_feed_count, COALESCE(cf.value, 0)
+			COALESCE(NULLIF(sc.independent_source_count, 0), sc.distinct_feed_count), COALESCE(cf.value, 0)
 		FROM story_clusters sc
 		LEFT JOIN feedback cf ON cf.target_type = 'cluster' AND cf.target_id = sc.id
 		WHERE sc.last_published_at >= ? AND sc.last_published_at < ?
@@ -614,7 +706,11 @@ func (g *EditionGenerator) generateTopicBriefs(
 		firstErr error
 		wg       sync.WaitGroup
 	)
-	sem := make(chan struct{}, editionMaxTopicWorkers)
+	workers := g.maxTopicWorkers
+	if workers <= 0 {
+		workers = editionMaxTopicWorkers
+	}
+	sem := make(chan struct{}, workers)
 
 	for i := range topics {
 		wg.Add(1)
@@ -843,6 +939,41 @@ func editionTitle(periodEnd time.Time, timezone string) string {
 		bucket = "Evening"
 	}
 	return local.Format("Monday, Jan 2") + " · " + bucket + " Edition"
+}
+
+func weeklyEditionTitle(periodStart, periodEnd time.Time, timezone string) string {
+	location, err := time.LoadLocation(timezone)
+	if err != nil {
+		location = time.UTC
+	}
+	start := periodStart.In(location)
+	end := periodEnd.In(location)
+	return fmt.Sprintf("Week of %s – %s · Weekly Edition", start.Format("Jan 2"), end.Format("Jan 2"))
+}
+
+func fallbackEditionSummary(briefs []model.EditionTopicBrief, sanitize func(string) string) (string, string) {
+	if len(briefs) == 0 {
+		return "", ""
+	}
+	var b strings.Builder
+	b.WriteString("Coverage highlights from this edition:\n")
+	for _, brief := range briefs {
+		name := strings.TrimSpace(brief.TopicName)
+		if name == "" {
+			name = brief.TopicSlug
+		}
+		if brief.StoryCount == 1 {
+			fmt.Fprintf(&b, "\n- **%s** (1 story)", name)
+		} else {
+			fmt.Fprintf(&b, "\n- **%s** (%d stories)", name, brief.StoryCount)
+		}
+	}
+	md := b.String()
+	var buf bytes.Buffer
+	if err := goldmark.Convert([]byte(md), &buf); err != nil {
+		return md, ""
+	}
+	return md, sanitize(buf.String())
 }
 
 func (g *EditionGenerator) persistEdition(ctx context.Context, edition model.Edition) (*model.Edition, error) {

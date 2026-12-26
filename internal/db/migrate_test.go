@@ -230,6 +230,7 @@ func TestMigrateIsIdempotentAndCreatesSchema(t *testing.T) {
 		"009_feedback_social_integration.sql", "010_job_retries.sql",
 		"011_source_groups.sql",
 		"012_story_comparisons.sql",
+		"013_ai_usage.sql",
 	}
 	if len(versions) != len(wantVersions) {
 		t.Fatalf("applied migrations = %v, want %v", versions, wantVersions)
@@ -251,6 +252,7 @@ func TestMigrateIsIdempotentAndCreatesSchema(t *testing.T) {
 		"social_sources", "social_accounts", "social_follows", "social_posts",
 		"social_post_attachments", "social_backlink_cache",
 		"social_post_embeddings", "social_post_topics",
+		"story_comparisons", "ai_usage_daily",
 		"schema_migrations",
 	}
 	for _, table := range tables {
