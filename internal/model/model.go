@@ -830,3 +830,75 @@ type AIUsageResponse struct {
 	ByRole           []AIUsageRoleSummary `json:"by_role"`
 	Daily            []AIUsageRow         `json:"daily"`
 }
+
+// FeedRule defines one deterministic pre-AI filter or routing rule evaluated
+// when feed articles are ingested.
+type FeedRule struct {
+	ID            int64     `json:"id"`
+	Name          string    `json:"name"`
+	FeedID        *int64    `json:"feed_id,omitempty"`
+	Priority      int       `json:"priority"`
+	Enabled       bool      `json:"enabled"`
+	TitleRegex    string    `json:"title_regex,omitempty"`
+	URLRegex      string    `json:"url_regex,omitempty"`
+	AuthorRegex   string    `json:"author_regex,omitempty"`
+	MinWords      int       `json:"min_words"`
+	MaxWords      int       `json:"max_words"`
+	Action        string    `json:"action"`
+	ActionTopicID *int64    `json:"action_topic_id,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
+	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+// RulePreviewHit is one recent article matched by a previewed FeedRule.
+type RulePreviewHit struct {
+	ArticleID   int64     `json:"article_id"`
+	FeedID      int64     `json:"feed_id"`
+	FeedTitle   string    `json:"feed_title"`
+	Title       string    `json:"title"`
+	URL         string    `json:"url"`
+	Author      string    `json:"author,omitempty"`
+	WordCount   int       `json:"word_count"`
+	PublishedAt time.Time `json:"published_at"`
+}
+
+// RulePreviewResponse is returned by POST /api/rules/preview.
+type RulePreviewResponse struct {
+	Checked int              `json:"checked"`
+	Matched int              `json:"matched"`
+	Matches []RulePreviewHit `json:"matches"`
+}
+
+// FeedHealthSummary counts subscribed feeds by diagnostic status.
+type FeedHealthSummary struct {
+	Total   int `json:"total"`
+	Healthy int `json:"healthy"`
+	Failing int `json:"failing"`
+	Stale   int `json:"stale"`
+	Paused  int `json:"paused"`
+}
+
+// FeedHealthItem reports diagnostic health for one subscribed feed.
+type FeedHealthItem struct {
+	ID              int64      `json:"id"`
+	Title           string     `json:"title"`
+	URL             string     `json:"url"`
+	SiteURL         string     `json:"site_url,omitempty"`
+	Kind            string     `json:"kind"`
+	Status          string     `json:"status"`
+	Paused          bool       `json:"paused"`
+	ErrorCount      int        `json:"error_count"`
+	LastError       string     `json:"last_error,omitempty"`
+	LastPolledAt    *time.Time `json:"last_polled_at,omitempty"`
+	NextPollAt      *time.Time `json:"next_poll_at,omitempty"`
+	LatestArticleAt *time.Time `json:"latest_article_at,omitempty"`
+	ArticleCount30d int        `json:"article_count_30d"`
+	DaysSincePost   *int       `json:"days_since_post,omitempty"`
+}
+
+// FeedHealthResponse is returned by GET /api/feeds/health.
+type FeedHealthResponse struct {
+	StaleDays int               `json:"stale_days"`
+	Summary   FeedHealthSummary `json:"summary"`
+	Feeds     []FeedHealthItem  `json:"feeds"`
+}

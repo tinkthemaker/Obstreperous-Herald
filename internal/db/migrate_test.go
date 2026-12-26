@@ -231,6 +231,7 @@ func TestMigrateIsIdempotentAndCreatesSchema(t *testing.T) {
 		"011_source_groups.sql",
 		"012_story_comparisons.sql",
 		"013_ai_usage.sql",
+		"014_feed_rules.sql",
 	}
 	if len(versions) != len(wantVersions) {
 		t.Fatalf("applied migrations = %v, want %v", versions, wantVersions)
@@ -252,7 +253,7 @@ func TestMigrateIsIdempotentAndCreatesSchema(t *testing.T) {
 		"social_sources", "social_accounts", "social_follows", "social_posts",
 		"social_post_attachments", "social_backlink_cache",
 		"social_post_embeddings", "social_post_topics",
-		"story_comparisons", "ai_usage_daily",
+		"story_comparisons", "ai_usage_daily", "feed_rules",
 		"schema_migrations",
 	}
 	for _, table := range tables {
@@ -835,7 +836,7 @@ func TestSchemaColumnInventory(t *testing.T) {
 			"id", "feed_id", "guid", "url", "canonical_url", "linked_urls", "title",
 			"author", "content_html", "content_text", "extracted_html", "extracted_text",
 			"extraction_status", "source_meta", "published_at", "fetched_at", "is_read",
-			"read_at", "is_saved", "saved_at", "state_updated_at", "freshrss_id",
+			"read_at", "is_saved", "saved_at", "state_updated_at", "freshrss_id", "ai_excluded",
 		},
 		"article_links":           {"article_id", "url"},
 		"article_embeddings":      {"article_id", "model", "dims", "embedding", "created_at"},
@@ -854,7 +855,7 @@ func TestSchemaColumnInventory(t *testing.T) {
 			"id", "slug", "name", "description", "embedding_model", "centroid_dims",
 			"centroid", "status", "created_at", "updated_at", "source", "prompt",
 		},
-		"article_topics": {"article_id", "topic_id", "confidence", "assigned_at"},
+		"article_topics": {"article_id", "topic_id", "confidence", "assigned_at", "source"},
 		"feedback":       {"id", "target_type", "target_id", "value", "created_at", "updated_at"},
 		"article_scores": {"article_id", "affinity_score", "is_dimmed", "updated_at"},
 		"jobs":           {"id", "kind", "dedupe_key", "payload", "status", "attempts", "run_after", "last_error", "created_at", "transient_attempts"},

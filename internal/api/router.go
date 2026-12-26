@@ -30,6 +30,7 @@ type RouterDeps struct {
 	Stream               *service.StreamService
 	Mutations            *service.MutationService
 	Feeds                *service.FeedService
+	Rules                *service.RuleService
 	Topics               *service.TopicService
 	Editions             *service.EditionService
 	Coverage             *service.CoverageService
@@ -60,6 +61,7 @@ type handlers struct {
 	stream               *service.StreamService
 	mutations            *service.MutationService
 	feeds                *service.FeedService
+	rules                *service.RuleService
 	topics               *service.TopicService
 	editions             *service.EditionService
 	coverage             *service.CoverageService
@@ -96,6 +98,7 @@ func NewRouter(deps RouterDeps) http.Handler {
 		stream:               deps.Stream,
 		mutations:            deps.Mutations,
 		feeds:                deps.Feeds,
+		rules:                deps.Rules,
 		topics:               deps.Topics,
 		editions:             deps.Editions,
 		coverage:             deps.Coverage,
@@ -142,6 +145,12 @@ func NewRouter(deps RouterDeps) http.Handler {
 	mux.Handle("POST /api/stream/mark-all-read", auth.RequireAuth(http.HandlerFunc(h.markAllRead)))
 	mux.Handle("POST /api/feedback", auth.RequireAuth(http.HandlerFunc(h.feedback)))
 	mux.Handle("GET /api/feeds", auth.RequireAuth(http.HandlerFunc(h.listFeeds)))
+	mux.Handle("GET /api/feeds/health", auth.RequireAuth(http.HandlerFunc(h.feedsHealth)))
+	mux.Handle("GET /api/rules", auth.RequireAuth(http.HandlerFunc(h.listRules)))
+	mux.Handle("POST /api/rules", auth.RequireAuth(http.HandlerFunc(h.createRule)))
+	mux.Handle("POST /api/rules/preview", auth.RequireAuth(http.HandlerFunc(h.previewRule)))
+	mux.Handle("PATCH /api/rules/{id}", auth.RequireAuth(http.HandlerFunc(h.updateRule)))
+	mux.Handle("DELETE /api/rules/{id}", auth.RequireAuth(http.HandlerFunc(h.deleteRule)))
 	mux.Handle("POST /api/feeds", auth.RequireAuth(http.HandlerFunc(h.createFeed)))
 	mux.Handle("POST /api/feeds/discover", auth.RequireAuth(http.HandlerFunc(h.discoverFeeds)))
 	mux.Handle("POST /api/feeds/opml", auth.RequireAuth(http.HandlerFunc(h.importOPML)))

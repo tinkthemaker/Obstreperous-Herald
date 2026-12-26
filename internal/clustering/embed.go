@@ -53,6 +53,22 @@ func (e *ArticleEmbedder) EmbedBatch(ctx context.Context, articleIDs []int64) er
 	if err != nil {
 		return err
 	}
+	excludedIDs, err := e.aiExcludedArticleIDs(ctx, articleIDs)
+	if err != nil {
+		return err
+	}
+	if len(excludedIDs) > 0 {
+		filtered := make([]int64, 0, len(articleIDs))
+		for _, id := range articleIDs {
+			if _, skip := excludedIDs[id]; !skip {
+				filtered = append(filtered, id)
+			}
+		}
+		articleIDs = filtered
+		if len(articleIDs) == 0 {
+			return nil
+		}
+	}
 
 	texts := make([]string, len(articleIDs))
 	for i, articleID := range articleIDs {
@@ -99,6 +115,27 @@ func (e *ArticleEmbedder) EmbedBatch(ctx context.Context, articleIDs []int64) er
 
 // manualArticleIDs returns the subset of articleIDs owned by the manual
 // read-it-later feed in one query so batch embedding stays fast.
+func (e *ArticleEmbedder) aiExcludedArticleIDs(ctx context.Context, articleIDs []int64) (map[int64]struct{}, error) {
+	rows, err := e.db.Query(ctx, `
+		SELECT id
+		FROM articles
+		WHERE id IN (SELECT value FROM json_each(?))
+		  AND ai_excluded = 1`, db.JSONInt64s(articleIDs))
+	if err != nil {
+		return nil, fmt.Errorf("load ai_excluded article ids: %w", err)
+	}
+	defer rows.Close()
+	out := make(map[int64]struct{})
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan ai_excluded article id: %w", err)
+		}
+		out[id] = struct{}{}
+	}
+	return out, rows.Err()
+}
+
 func (e *ArticleEmbedder) manualArticleIDs(ctx context.Context, articleIDs []int64) (map[int64]struct{}, error) {
 	rows, err := e.db.Query(ctx, `
 		SELECT a.id
@@ -150,7 +187,7 @@ func (e *ArticleEmbedder) EmbedArchiveBatch(ctx context.Context, batchSize int) 
 		FROM articles a
 		LEFT JOIN article_embeddings e
 			ON e.article_id = a.id AND e.model = ?
-		WHERE e.article_id IS NULL
+		WHERE e.article_id IS NULL AND a.ai_excluded = 0
 		ORDER BY a.published_at DESC, a.id DESC
 		LIMIT ?`, e.modelName, batchSize)
 	if err != nil {

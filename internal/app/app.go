@@ -215,10 +215,11 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 	}
 
 	queue := jobs.NewQueue(d)
-	poller := feeds.NewPoller(d, httpClient, queue, cfg.PollerWorkers)
-	hydrator := feeds.NewHydrator(d, httpClient)
 	discoverer := feeds.NewDiscoverer(httpClient)
+	poller := feeds.NewPoller(d, httpClient, queue, cfg.PollerWorkers).WithDiscoverer(discoverer)
+	hydrator := feeds.NewHydrator(d, httpClient)
 	opml := feeds.NewOPMLService(d)
+	ruleService := service.NewRuleService(d)
 	promptService := service.NewPromptService(d)
 
 	articleEmbedder := clustering.NewArticleEmbedder(d, embedder, queue, cfg.EmbedModel)
@@ -368,6 +369,7 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 		Stream:               stream,
 		Mutations:            mutations,
 		Feeds:                feedService,
+		Rules:                ruleService,
 		Topics:               topicService,
 		Editions:             editionService,
 		Coverage:             coverageService,

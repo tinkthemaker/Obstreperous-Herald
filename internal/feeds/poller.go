@@ -21,6 +21,7 @@ import (
 
 	"github.com/obra/edition/internal/db"
 	"github.com/obra/edition/internal/model"
+	"github.com/obra/edition/internal/rules"
 )
 
 const (
@@ -38,10 +39,11 @@ const (
 // Poller fetches due feeds, stores new articles, and enqueues the hydration or
 // embedding jobs that follow an insert.
 type Poller struct {
-	db       *db.DB
-	client   *http.Client
-	enqueuer model.JobEnqueuer
-	workers  int
+	db         *db.DB
+	client     *http.Client
+	enqueuer   model.JobEnqueuer
+	discoverer model.FeedDiscoverer
+	workers    int
 }
 
 // NewPoller builds a Poller that stores state in d and fetches feeds with
@@ -57,16 +59,24 @@ func NewPoller(d *db.DB, httpClient *http.Client, enqueuer model.JobEnqueuer, wo
 	return &Poller{db: d, client: httpClient, enqueuer: enqueuer, workers: workers}
 }
 
+// WithDiscoverer enables unambiguous 404 feed auto-rediscovery.
+func (p *Poller) WithDiscoverer(discoverer model.FeedDiscoverer) *Poller {
+	p.discoverer = discoverer
+	return p
+}
+
 var _ model.FeedPollerTrigger = (*Poller)(nil)
 
 // pollFeed is the feed state one poll needs before making a request.
 type pollFeed struct {
 	kind            string
 	url             string
+	siteURL         string
 	etag            string
 	lastModified    string
 	pollIntervalSec int
 	errorCount      int
+	lastError       string
 	unsubscribedAt  string
 }
 
@@ -77,11 +87,11 @@ type pollFeed struct {
 func (p *Poller) PollFeedNow(ctx context.Context, feedID int64) error {
 	var feed pollFeed
 	err := p.db.QueryRow(ctx, `
-		SELECT kind, url, COALESCE(etag, ''), COALESCE(last_modified, ''), poll_interval_sec, error_count,
-		       COALESCE(unsubscribed_at, '')
+		SELECT kind, url, COALESCE(site_url, ''), COALESCE(etag, ''), COALESCE(last_modified, ''), poll_interval_sec, error_count,
+		       COALESCE(last_error, ''), COALESCE(unsubscribed_at, '')
 		FROM feeds
 		WHERE id = ?`, feedID,
-	).Scan(&feed.kind, &feed.url, &feed.etag, &feed.lastModified, &feed.pollIntervalSec, &feed.errorCount, &feed.unsubscribedAt)
+	).Scan(&feed.kind, &feed.url, &feed.siteURL, &feed.etag, &feed.lastModified, &feed.pollIntervalSec, &feed.errorCount, &feed.lastError, &feed.unsubscribedAt)
 	if err != nil {
 		return fmt.Errorf("load feed %d: %w", feedID, err)
 	}
@@ -104,17 +114,52 @@ func (p *Poller) PollFeedNow(ctx context.Context, feedID int64) error {
 		request.Header.Set("If-Modified-Since", feed.lastModified)
 	}
 
-	response, err := p.client.Do(request)
+	// Track whether every redirect hop was permanent (301/308) while
+	// delegating all SSRF and hop-limit checks to p.client.CheckRedirect.
+	clientCopy := *p.client
+	hadRedirect := false
+	allPermanent := true
+	origCheckRedirect := p.client.CheckRedirect
+	clientCopy.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if origCheckRedirect != nil {
+			if err := origCheckRedirect(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		hadRedirect = true
+		if req.Response == nil || (req.Response.StatusCode != http.StatusMovedPermanently && req.Response.StatusCode != http.StatusPermanentRedirect) {
+			allPermanent = false
+		}
+		return nil
+	}
+
+	response, err := clientCopy.Do(request)
 	if err != nil {
 		return p.recordPollFailure(ctx, feedID, feed.errorCount,
 			pollerShortError(fmt.Errorf("fetch feed: %w", err)))
 	}
 	defer response.Body.Close()
 
+	permanentURL := ""
+	if hadRedirect && allPermanent && response.Request != nil && response.Request.URL != nil {
+		if candidate := SafeHTTPURL(response.Request.URL.String()); candidate != "" && candidate != feed.url {
+			permanentURL = candidate
+		}
+	}
+
 	switch response.StatusCode {
 	case http.StatusNotModified:
 		now := time.Now().UTC()
 		nextPollAt := now.Add(time.Duration(feed.pollIntervalSec) * time.Second)
+		if permanentURL != "" {
+			if updated, err := p.updateFeedURLIfUnused(ctx, p.db, feedID, feed.url, permanentURL); err != nil {
+				return fmt.Errorf("update redirected feed %d url: %w", feedID, err)
+			} else if updated {
+				slog.Info("feed url updated after permanent redirect", "feed_id", feedID)
+			}
+		}
 		_, err := p.db.Exec(ctx, `
 			UPDATE feeds
 			SET last_polled_at = ?,
@@ -128,6 +173,12 @@ func (p *Poller) PollFeedNow(ctx context.Context, feedID int64) error {
 		}
 		return nil
 	case http.StatusOK:
+	case http.StatusNotFound:
+		if p.discoverer != nil && feed.errorCount >= 2 && feed.lastError == "HTTP 404" {
+			p.tryRediscoverFeed(ctx, feedID, feed.url, feed.siteURL)
+		}
+		return p.recordPollFailure(ctx, feedID, feed.errorCount,
+			fmt.Sprintf("HTTP %d", response.StatusCode))
 	default:
 		return p.recordPollFailure(ctx, feedID, feed.errorCount,
 			fmt.Sprintf("HTTP %d", response.StatusCode))
@@ -172,14 +223,30 @@ func (p *Poller) PollFeedNow(ctx context.Context, feedID int64) error {
 		return nil
 	}
 
+	var compiledRules []*rules.CompiledRule
+	if len(parsed.Items) > 0 {
+		compiledRules, err = p.loadFeedRules(ctx, tx, feedID)
+		if err != nil {
+			return err
+		}
+	}
+
 	newArticles := make([]pollNewArticle, 0, len(parsed.Items))
 	for _, item := range parsed.Items {
-		article, inserted, err := p.insertArticle(ctx, tx, feedID, feed.url, parsed.Link, legacyIDRulesFor(parsed), item)
+		article, inserted, err := p.insertArticle(ctx, tx, feedID, feed.url, parsed.Link, legacyIDRulesFor(parsed), compiledRules, item)
 		if err != nil {
 			return err
 		}
 		if inserted {
 			newArticles = append(newArticles, article)
+		}
+	}
+
+	if permanentURL != "" {
+		if updated, err := p.updateFeedURLIfUnused(ctx, tx, feedID, feed.url, permanentURL); err != nil {
+			return fmt.Errorf("update redirected feed %d url: %w", feedID, err)
+		} else if updated {
+			slog.Info("feed url updated after permanent redirect", "feed_id", feedID)
 		}
 	}
 
@@ -222,6 +289,9 @@ func (p *Poller) PollFeedNow(ctx context.Context, feedID int64) error {
 
 	if p.enqueuer != nil {
 		for _, article := range newArticles {
+			if article.skipAI {
+				continue
+			}
 			kind := "embed"
 			if ShouldHydrateText(article.contentText) {
 				kind = "hydrate"
@@ -337,11 +407,139 @@ func (p *Poller) recordPollPanic(ctx context.Context, feedID int64, r any) {
 type pollNewArticle struct {
 	id          int64
 	contentText string
+	skipAI      bool
+}
+
+func (p *Poller) loadFeedRules(ctx context.Context, q db.Querier, feedID int64) ([]*rules.CompiledRule, error) {
+	rows, err := q.Query(ctx, `
+		SELECT id, name, feed_id, priority, enabled, title_regex, url_regex,
+		       author_regex, min_words, max_words, action, action_topic_id
+		FROM feed_rules
+		WHERE enabled = 1 AND (feed_id IS NULL OR feed_id = ?)
+		ORDER BY priority ASC, id ASC`, feedID)
+	if err != nil {
+		return nil, fmt.Errorf("load feed rules for feed %d: %w", feedID, err)
+	}
+	defer rows.Close()
+
+	compiled := make([]*rules.CompiledRule, 0)
+	for rows.Next() {
+		var r model.FeedRule
+		if err := rows.Scan(
+			&r.ID, &r.Name, &r.FeedID, &r.Priority, &r.Enabled,
+			&r.TitleRegex, &r.URLRegex, &r.AuthorRegex,
+			&r.MinWords, &r.MaxWords, &r.Action, &r.ActionTopicID,
+		); err != nil {
+			return nil, fmt.Errorf("scan feed rule: %w", err)
+		}
+		cr, err := rules.Compile(r)
+		if err != nil {
+			slog.Warn("skipping invalid feed rule", "rule_id", r.ID, "error", err)
+			continue
+		}
+		compiled = append(compiled, cr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate feed rules: %w", err)
+	}
+	return compiled, nil
+}
+
+func (p *Poller) updateFeedURLIfUnused(ctx context.Context, q db.DBTX, feedID int64, oldURL, newURL string) (bool, error) {
+	res, err := q.Exec(ctx, `
+		UPDATE feeds
+		SET url = ?
+		WHERE id = ?
+		  AND url = ?
+		  AND unsubscribed_at IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM feeds WHERE url = ? AND id <> ?)`,
+		newURL, feedID, oldURL, newURL, feedID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func (p *Poller) tryRediscoverFeed(ctx context.Context, feedID int64, oldURL, siteURL string) {
+	target := SafeHTTPURL(siteURL)
+	if target == "" {
+		parsed, err := url.Parse(oldURL)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+			return
+		}
+		target = parsed.Scheme + "://" + parsed.Host + "/"
+	}
+	discCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	found, err := p.discoverer.Discover(discCtx, target)
+	if err != nil {
+		return
+	}
+	unique := make([]string, 0, len(found))
+	seen := make(map[string]struct{})
+	for _, cand := range found {
+		u := SafeHTTPURL(cand.URL)
+		if u == "" || u == oldURL {
+			continue
+		}
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
+		unique = append(unique, u)
+	}
+	if len(unique) != 1 {
+		return
+	}
+	newURL := unique[0]
+	if !p.verifyFeedCandidate(discCtx, newURL) {
+		return
+	}
+	res, err := p.db.Exec(ctx, `
+		UPDATE feeds
+		SET url = ?, etag = NULL, last_modified = NULL
+		WHERE id = ?
+		  AND url = ?
+		  AND unsubscribed_at IS NULL
+		  AND NOT EXISTS (SELECT 1 FROM feeds WHERE url = ? AND id <> ?)`,
+		newURL, feedID, oldURL, newURL, feedID)
+	if err != nil {
+		pollerLogError(ctx, "self-heal feed url", err, "feed_id", feedID)
+		return
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		slog.Info("feed url self-healed via rediscovery", "feed_id", feedID)
+	}
+}
+
+func (p *Poller) verifyFeedCandidate(ctx context.Context, candidateURL string) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, candidateURL, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", pollUserAgent)
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, pollMaxBodyBytes))
+	if err != nil {
+		return false
+	}
+	parser := gofeed.NewParser()
+	parser.AtomTranslator = &atomRelatedTranslator{&gofeed.DefaultAtomTranslator{}}
+	_, err = parser.Parse(bytes.NewReader(body))
+	return err == nil
 }
 
 // insertArticle maps one feed item to an article row, inserting it unless the
 // feed already has an article with the same GUID.
-func (p *Poller) insertArticle(ctx context.Context, tx db.DBTX, feedID int64, feedURL string, feedLink string, legacyRules legacyIDRules, item *gofeed.Item) (pollNewArticle, bool, error) {
+func (p *Poller) insertArticle(ctx context.Context, tx db.DBTX, feedID int64, feedURL string, feedLink string, legacyRules legacyIDRules, compiledRules []*rules.CompiledRule, item *gofeed.Item) (pollNewArticle, bool, error) {
 	contentRaw := item.Content
 	if contentRaw == "" {
 		contentRaw = item.Description
@@ -415,10 +613,34 @@ func (p *Poller) insertArticle(ctx context.Context, tx db.DBTX, feedID int64, fe
 		}
 	}
 
+	var outcome rules.Outcome
+	if len(compiledRules) > 0 {
+		authorStr := ""
+		if s, ok := author.(string); ok {
+			authorStr = s
+		}
+		outcome = rules.Evaluate(compiledRules, rules.Candidate{
+			FeedID:      feedID,
+			Title:       title,
+			URL:         articleURL,
+			Author:      authorStr,
+			ContentText: contentText,
+		})
+	}
+	isRead := outcome.MarkRead
+	isSaved := outcome.AutoSave
+	var readAt, savedAt any
+	if isRead {
+		readAt = db.FormatTime(now)
+	}
+	if isSaved {
+		savedAt = db.FormatTime(now)
+	}
+
 	var articleID int64
 	err := tx.WriteQueryRow(ctx, `
-		INSERT INTO articles (feed_id, guid, url, canonical_url, linked_urls, title, author, content_html, content_text, published_at, fetched_at, state_updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO articles (feed_id, guid, url, canonical_url, linked_urls, title, author, content_html, content_text, published_at, fetched_at, is_read, read_at, is_saved, saved_at, ai_excluded, state_updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (feed_id, guid) DO NOTHING
 		RETURNING id`,
 		feedID,
@@ -432,6 +654,11 @@ func (p *Poller) insertArticle(ctx context.Context, tx db.DBTX, feedID int64, fe
 		contentText,
 		publishedAtValue,
 		db.FormatTime(now),
+		isRead,
+		readAt,
+		isSaved,
+		savedAt,
+		outcome.SkipAI,
 		db.FormatTime(now),
 	).Scan(&articleID)
 	if errors.Is(err, db.ErrNoRows) {
@@ -440,7 +667,15 @@ func (p *Poller) insertArticle(ctx context.Context, tx db.DBTX, feedID int64, fe
 	if err != nil {
 		return pollNewArticle{}, false, fmt.Errorf("insert article %q: %w", guid, err)
 	}
-	return pollNewArticle{id: articleID, contentText: contentText}, true, nil
+	for _, topicID := range outcome.TopicIDs {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO article_topics (article_id, topic_id, confidence, source)
+			VALUES (?, ?, 1.0, 'rule')
+			ON CONFLICT (article_id, topic_id) DO UPDATE SET confidence = 1.0, source = 'rule'`, articleID, topicID); err != nil {
+			return pollNewArticle{}, false, fmt.Errorf("assign rule topic %d to article %d: %w", topicID, articleID, err)
+		}
+	}
+	return pollNewArticle{id: articleID, contentText: contentText, skipAI: outcome.SkipAI}, true, nil
 }
 
 func (p *Poller) updateExistingArticle(ctx context.Context, tx db.DBTX, feedID int64, guid, title, contentHTML, contentText, linkedJSON string, updatedParsed *time.Time, now time.Time) error {
