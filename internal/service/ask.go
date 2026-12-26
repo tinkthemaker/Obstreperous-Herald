@@ -146,12 +146,14 @@ func (s *AskService) Ask(ctx context.Context, req model.AskRequest) (*model.AskR
 
 	claims := make([]model.AskClaim, 0, min(len(output.Claims), askMaxClaims))
 	citedIDs := make(map[int64]struct{})
+	dropped := len(output.Claims) > askMaxClaims
 	for _, rawClaim := range output.Claims {
 		if len(claims) >= askMaxClaims {
 			break
 		}
 		text, ok := comparisonPlainText(rawClaim.Text)
 		if !ok {
+			dropped = true
 			continue
 		}
 		var verified []model.AskEvidence
@@ -169,6 +171,8 @@ func (s *AskService) Ask(ctx context.Context, req model.AskRequest) (*model.AskR
 		}
 		if len(verified) > 0 {
 			claims = append(claims, model.AskClaim{Text: text, Evidence: verified})
+		} else {
+			dropped = true
 		}
 	}
 
@@ -184,6 +188,15 @@ func (s *AskService) Ask(ctx context.Context, req model.AskRequest) (*model.AskR
 		}, nil
 	}
 
+	summary := strings.TrimSpace(output.Summary)
+	if dropped {
+		parts := make([]string, 0, len(claims))
+		for _, c := range claims {
+			parts = append(parts, strings.TrimSpace(c.Text))
+		}
+		summary = strings.Join(parts, " ")
+	}
+
 	citedSources := make([]model.AskSource, 0, len(citedIDs))
 	for _, src := range sources {
 		if _, ok := citedIDs[src.ArticleID]; ok {
@@ -193,7 +206,7 @@ func (s *AskService) Ask(ctx context.Context, req model.AskRequest) (*model.AskR
 
 	return &model.AskResponse{
 		Question:   question,
-		Summary:    strings.TrimSpace(output.Summary),
+		Summary:    summary,
 		Claims:     claims,
 		Sources:    citedSources,
 		SearchMode: searchResp.EffectiveMode,

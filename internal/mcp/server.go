@@ -189,10 +189,11 @@ func toolDefinitions() []toolDefinition {
 				"type":     "object",
 				"required": []string{"query"},
 				"properties": map[string]any{
-					"query": map[string]any{"type": "string"},
-					"mode":  map[string]any{"type": "string", "enum": []string{"hybrid", "fts", "semantic"}},
-					"scope": map[string]any{"type": "string", "enum": []string{"all", "topic", "feed", "saved", "social"}},
-					"limit": map[string]any{"type": "integer"},
+					"query":    map[string]any{"type": "string"},
+					"mode":     map[string]any{"type": "string", "enum": []string{"hybrid", "fts", "semantic"}},
+					"scope":    map[string]any{"type": "string", "enum": []string{"all", "topic", "feed", "saved", "social"}},
+					"scope_id": map[string]any{"type": "integer", "description": "Required positive feed or topic ID when scope is 'feed' or 'topic'."},
+					"limit":    map[string]any{"type": "integer"},
 				},
 			},
 		},
@@ -204,7 +205,8 @@ func toolDefinitions() []toolDefinition {
 				"required": []string{"question"},
 				"properties": map[string]any{
 					"question": map[string]any{"type": "string"},
-					"scope":    map[string]any{"type": "string"},
+					"scope":    map[string]any{"type": "string", "enum": []string{"all", "topic", "feed", "saved", "social"}},
+					"scope_id": map[string]any{"type": "integer", "description": "Required positive feed or topic ID when scope is 'feed' or 'topic'."},
 					"limit":    map[string]any{"type": "integer"},
 				},
 			},
@@ -215,10 +217,11 @@ func toolDefinitions() []toolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"scope":  map[string]any{"type": "string"},
-					"filter": map[string]any{"type": "string", "enum": []string{"unread", "all"}},
-					"sort":   map[string]any{"type": "string", "enum": []string{"ranked", "chrono"}},
-					"limit":  map[string]any{"type": "integer"},
+					"scope":    map[string]any{"type": "string", "enum": []string{"all", "topic", "feed", "saved", "social"}},
+					"scope_id": map[string]any{"type": "integer", "description": "Required positive feed or topic ID when scope is 'feed' or 'topic'."},
+					"filter":   map[string]any{"type": "string", "enum": []string{"unread", "all"}},
+					"sort":     map[string]any{"type": "string", "enum": []string{"ranked", "chrono"}},
+					"limit":    map[string]any{"type": "integer"},
 				},
 			},
 		},
@@ -284,13 +287,21 @@ func (s *Server) callTool(ctx context.Context, params toolCallParams) toolResult
 		if q == "" {
 			return errResult("query is required")
 		}
+		sc := strArg(args, "scope")
+		scopeID := intArg(args, "scope_id")
+		if (sc == "feed" || sc == "topic") && scopeID <= 0 {
+			return errResult("positive scope_id is required when scope is 'feed' or 'topic'")
+		}
 		path = "/api/search"
 		query.Set("q", q)
 		if m := strArg(args, "mode"); m != "" {
 			query.Set("mode", m)
 		}
-		if sc := strArg(args, "scope"); sc != "" {
+		if sc != "" {
 			query.Set("scope", sc)
+		}
+		if scopeID > 0 {
+			query.Set("id", strconv.Itoa(scopeID))
 		}
 		if lim := intArg(args, "limit"); lim > 0 {
 			query.Set("limit", strconv.Itoa(lim))
@@ -300,20 +311,37 @@ func (s *Server) callTool(ctx context.Context, params toolCallParams) toolResult
 		if q == "" {
 			return errResult("question is required")
 		}
+		sc := strArg(args, "scope")
+		scopeID := intArg(args, "scope_id")
+		if (sc == "feed" || sc == "topic") && scopeID <= 0 {
+			return errResult("positive scope_id is required when scope is 'feed' or 'topic'")
+		}
 		method = http.MethodPost
 		path = "/api/search/ask"
 		payload := map[string]any{"question": q}
-		if sc := strArg(args, "scope"); sc != "" {
+		if sc != "" {
 			payload["scope"] = sc
+		}
+		if scopeID > 0 {
+			payload["scope_id"] = scopeID
 		}
 		if lim := intArg(args, "limit"); lim > 0 {
 			payload["limit"] = lim
 		}
 		body = payload
 	case "edition_stream":
+		sc := strArg(args, "scope")
+		if sc == "" {
+			sc = "all"
+		}
+		scopeID := intArg(args, "scope_id")
+		if (sc == "feed" || sc == "topic") && scopeID <= 0 {
+			return errResult("positive scope_id is required when scope is 'feed' or 'topic'")
+		}
 		path = "/api/stream"
-		if sc := strArg(args, "scope"); sc != "" {
-			query.Set("scope", sc)
+		query.Set("scope", sc)
+		if scopeID > 0 {
+			query.Set("id", strconv.Itoa(scopeID))
 		}
 		if f := strArg(args, "filter"); f != "" {
 			query.Set("filter", f)

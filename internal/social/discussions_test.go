@@ -28,7 +28,9 @@ func TestHNDiscussionConnectorMatchesCanonicalURLOnly(t *testing.T) {
 }
 
 func TestLobstersDiscussionConnectorMatchesCanonicalURLOnly(t *testing.T) {
+	var paths []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`[
 			{"short_id":"abc123","title":"Great Read","url":"https://example.com/post/","comments_url":"https://lobste.rs/s/abc123/great_read","submitter_user":"alice","score":42,"comment_count":19,"created_at":"2026-12-26T02:00:00Z"},
@@ -38,11 +40,32 @@ func TestLobstersDiscussionConnectorMatchesCanonicalURLOnly(t *testing.T) {
 	defer srv.Close()
 
 	conn := NewLobstersConnector(DiscussionOptions{BaseURL: srv.URL, HTTPClient: srv.Client()})
-	res, err := conn.SearchBacklinks(context.Background(), SourceConfig{}, "https://example.com/post", 10)
-	if err != nil {
-		t.Fatalf("Lobsters SearchBacklinks: %v", err)
+	for _, rawURL := range []string{"https://example.com/post", "https://www.example.com/post"} {
+		res, err := conn.SearchBacklinks(context.Background(), SourceConfig{}, rawURL, 10)
+		if err != nil {
+			t.Fatalf("Lobsters SearchBacklinks(%s): %v", rawURL, err)
+		}
+		if len(res.Posts) != 1 || res.Posts[0].RemoteID != "abc123" || res.Posts[0].ReplyCount != 19 {
+			t.Fatalf("unexpected Lobsters results for %s: %+v", rawURL, res.Posts)
+		}
 	}
-	if len(res.Posts) != 1 || res.Posts[0].RemoteID != "abc123" || res.Posts[0].ReplyCount != 19 {
-		t.Fatalf("unexpected Lobsters results: %+v", res.Posts)
+	if len(paths) != 2 || paths[0] != "/domains/example.com.json" || paths[1] != "/domains/example.com.json" {
+		t.Fatalf("unexpected Lobsters request paths: %v", paths)
+	}
+}
+
+func TestLobstersDiscussionConnectorTreats404AsEmpty(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	conn := NewLobstersConnector(DiscussionOptions{BaseURL: srv.URL, HTTPClient: srv.Client()})
+	res, err := conn.SearchBacklinks(context.Background(), SourceConfig{}, "https://unknown.example/post", 10)
+	if err != nil {
+		t.Fatalf("expected nil error on 404, got %v", err)
+	}
+	if len(res.Posts) != 0 || res.HitsTotal != 0 {
+		t.Fatalf("expected empty result on 404, got %+v", res)
 	}
 }

@@ -541,6 +541,7 @@ type socialSourcePayload struct {
 // socialBacklinkPayload is the job payload for social backlink lookups.
 type socialBacklinkPayload struct {
 	CanonicalURL string `json:"canonical_url"`
+	Platform     string `json:"platform,omitempty"`
 }
 
 // socialPostPayload is the job payload for social post embedding and clustering.
@@ -744,8 +745,8 @@ func (a *App) registerHandlers() {
 		if err := decodeJobPayload(payload, &p); err != nil {
 			return err
 		}
-		if err := a.Social.RunBacklinkFetch(ctx, p.CanonicalURL); err != nil {
-			return fmt.Errorf("fetch social backlinks for %q: %w", p.CanonicalURL, err)
+		if err := a.Social.RunBacklinkFetchPlatform(ctx, p.CanonicalURL, p.Platform); err != nil {
+			return fmt.Errorf("fetch social backlinks for %q (%s): %w", p.CanonicalURL, p.Platform, err)
 		}
 		return nil
 	})
@@ -1147,7 +1148,8 @@ func (a *App) enqueueDueSocialJobs(ctx context.Context, now time.Time) error {
 	}
 	rows.Close()
 
-	var networkPlatform string
+	var networkPlatforms []string
+	seenNetPlat := make(map[string]bool)
 	pollBucket := nowUTC.Unix() / int64(socialPollInterval/time.Second)
 	followsBucket := nowUTC.Unix() / int64(socialFollowsInterval/time.Second)
 	for _, s := range sources {
@@ -1161,8 +1163,9 @@ func (a *App) enqueueDueSocialJobs(ctx context.Context, now time.Time) error {
 		if cfg.VoiceScope == "" {
 			cfg.VoiceScope = "follows_and_network"
 		}
-		if networkPlatform == "" && cfg.VoiceScope == "follows_and_network" && (a.Social == nil || a.Social.HasBacklinks(s.platform)) {
-			networkPlatform = s.platform
+		if !seenNetPlat[s.platform] && cfg.VoiceScope == "follows_and_network" && (a.Social == nil || a.Social.HasBacklinks(s.platform)) {
+			seenNetPlat[s.platform] = true
+			networkPlatforms = append(networkPlatforms, s.platform)
 		}
 		if s.lastSyncedAt == nil || !s.lastSyncedAt.After(pollCutoff) {
 			dedupeKey := fmt.Sprintf("social_timeline_poll:%d:%d", s.id, pollBucket)
@@ -1178,62 +1181,64 @@ func (a *App) enqueueDueSocialJobs(ctx context.Context, now time.Time) error {
 		}
 	}
 
-	if networkPlatform == "" {
+	if len(networkPlatforms) == 0 {
 		return nil
 	}
 
 	nowStr := db.FormatTime(nowUTC)
 	windowStart := db.FormatTime(nowUTC.Add(-socialBacklinkWindow))
-	urlRows, err := a.DB.Query(ctx, `
-		SELECT COALESCE(NULLIF(trim(a.canonical_url), ''), a.url) AS target_url
-		FROM story_clusters sc
-		JOIN story_cluster_articles sca ON sca.cluster_id = sc.id
-		JOIN articles a ON a.id = sca.article_id
-		JOIN feeds f ON f.id = a.feed_id
-		WHERE sc.distinct_feed_count >= 2
-		  AND sc.last_published_at >= ?
-		  AND f.kind NOT IN ('manual', 'social')
-		  AND COALESCE(NULLIF(trim(a.canonical_url), ''), a.url) LIKE 'http%'
-		  AND NOT EXISTS (
-			SELECT 1 FROM social_backlink_cache sbc
-			WHERE sbc.platform = ?
-			  AND sbc.canonical_url = COALESCE(NULLIF(trim(a.canonical_url), ''), a.url)
-			  AND sbc.expires_at > ?
-		  )
-		ORDER BY sc.last_published_at DESC, sc.id DESC, a.published_at DESC, a.id ASC
-		LIMIT 60`, windowStart, networkPlatform, nowStr)
-	if err != nil {
-		return fmt.Errorf("query cluster backlink candidates: %w", err)
-	}
-	var candidates []string
-	seenURLs := make(map[string]bool)
-	for urlRows.Next() {
-		var rawURL string
-		if err := urlRows.Scan(&rawURL); err != nil {
-			urlRows.Close()
-			return fmt.Errorf("scan cluster backlink URL: %w", err)
-		}
-		cu := feeds.CanonicalizeURL(feeds.SafeHTTPURL(rawURL))
-		if cu == "" || seenURLs[cu] {
-			continue
-		}
-		seenURLs[cu] = true
-		candidates = append(candidates, cu)
-		if len(candidates) >= socialBacklinkBatchLimit {
-			break
-		}
-	}
-	if err := urlRows.Err(); err != nil {
-		urlRows.Close()
-		return fmt.Errorf("iterate cluster backlink URLs: %w", err)
-	}
-	urlRows.Close()
-
 	backlinkBucket := nowUTC.Unix() / int64(socialSchedulerInterval/time.Second)
-	for _, cu := range candidates {
-		dedupeKey := fmt.Sprintf("social_backlink_fetch:%s:%d", cu, backlinkBucket)
-		if err := a.Queue.EnqueueOnce(ctx, service.JobKindSocialBacklink, dedupeKey, socialBacklinkPayload{CanonicalURL: cu}); err != nil {
-			return fmt.Errorf("enqueue backlink fetch for %q: %w", cu, err)
+	for _, networkPlatform := range networkPlatforms {
+		urlRows, err := a.DB.Query(ctx, `
+			SELECT COALESCE(NULLIF(trim(a.canonical_url), ''), a.url) AS target_url
+			FROM story_clusters sc
+			JOIN story_cluster_articles sca ON sca.cluster_id = sc.id
+			JOIN articles a ON a.id = sca.article_id
+			JOIN feeds f ON f.id = a.feed_id
+			WHERE sc.distinct_feed_count >= 2
+			  AND sc.last_published_at >= ?
+			  AND f.kind NOT IN ('manual', 'social')
+			  AND COALESCE(NULLIF(trim(a.canonical_url), ''), a.url) LIKE 'http%'
+			  AND NOT EXISTS (
+				SELECT 1 FROM social_backlink_cache sbc
+				WHERE sbc.platform = ?
+				  AND sbc.canonical_url = COALESCE(NULLIF(trim(a.canonical_url), ''), a.url)
+				  AND sbc.expires_at > ?
+			  )
+			ORDER BY sc.last_published_at DESC, sc.id DESC, a.published_at DESC, a.id ASC
+			LIMIT 60`, windowStart, networkPlatform, nowStr)
+		if err != nil {
+			return fmt.Errorf("query cluster backlink candidates for %s: %w", networkPlatform, err)
+		}
+		var candidates []string
+		seenURLs := make(map[string]bool)
+		for urlRows.Next() {
+			var rawURL string
+			if err := urlRows.Scan(&rawURL); err != nil {
+				urlRows.Close()
+				return fmt.Errorf("scan cluster backlink URL: %w", err)
+			}
+			cu := feeds.CanonicalizeURL(feeds.SafeHTTPURL(rawURL))
+			if cu == "" || seenURLs[cu] {
+				continue
+			}
+			seenURLs[cu] = true
+			candidates = append(candidates, cu)
+			if len(candidates) >= socialBacklinkBatchLimit {
+				break
+			}
+		}
+		if err := urlRows.Err(); err != nil {
+			urlRows.Close()
+			return fmt.Errorf("iterate cluster backlink URLs: %w", err)
+		}
+		urlRows.Close()
+
+		for _, cu := range candidates {
+			dedupeKey := fmt.Sprintf("social_backlink_fetch:%s:%s:%d", networkPlatform, cu, backlinkBucket)
+			if err := a.Queue.EnqueueOnce(ctx, service.JobKindSocialBacklink, dedupeKey, socialBacklinkPayload{CanonicalURL: cu, Platform: networkPlatform}); err != nil {
+				return fmt.Errorf("enqueue backlink fetch for %q (%s): %w", cu, networkPlatform, err)
+			}
 		}
 	}
 	return nil

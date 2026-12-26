@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -37,7 +38,7 @@ func TestAskServiceVerifiesQuotesAndDropsHallucinations(t *testing.T) {
 	}
 
 	reply, _ := json.Marshal(map[string]any{
-		"summary": "Congress passed chip export rules.",
+		"summary": "Congress passed chip export rules and the ban starts Friday.",
 		"claims": []map[string]any{
 			{
 				"text":     "Congress passed bipartisan export controls on AI accelerators.",
@@ -57,11 +58,33 @@ func TestAskServiceVerifiesQuotesAndDropsHallucinations(t *testing.T) {
 	if resp.Unverified {
 		t.Fatal("expected verified response")
 	}
+	if strings.Contains(resp.Summary, "Friday") || !strings.Contains(resp.Summary, "Congress passed bipartisan export controls on AI accelerators.") {
+		t.Fatalf("expected summary rebuilt from verified claims without dropped claim text, got %q", resp.Summary)
+	}
 	if len(resp.Claims) != 1 || resp.Claims[0].Text != "Congress passed bipartisan export controls on AI accelerators." {
 		t.Fatalf("unexpected verified claims: %+v", resp.Claims)
 	}
 	if len(resp.Sources) != 1 || resp.Sources[0].ArticleID != artID {
 		t.Fatalf("unexpected sources: %+v", resp.Sources)
+	}
+
+	// All claims verified -> preserve model summary verbatim.
+	allGoodReply, _ := json.Marshal(map[string]any{
+		"summary": "Custom verified summary.",
+		"claims": []map[string]any{
+			{
+				"text":     "Congress passed bipartisan export controls on AI accelerators.",
+				"evidence": []map[string]any{{"article_id": artID, "quote": "Congress passed bipartisan chip export restrictions"}},
+			},
+		},
+	})
+	allGoodResp, err := NewAskService(d, searchSvc, &stubAskLLM{replyJSON: string(allGoodReply)}, "mistral-5-flash").
+		Ask(ctx, model.AskRequest{Question: "chip export"})
+	if err != nil {
+		t.Fatalf("Ask all verified: %v", err)
+	}
+	if allGoodResp.Summary != "Custom verified summary." {
+		t.Fatalf("expected original summary preserved when no claims dropped, got %q", allGoodResp.Summary)
 	}
 
 	// All fabricated quotes -> Unverified with empty summary.

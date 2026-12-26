@@ -132,7 +132,7 @@ func (c *HNConnector) SearchBacklinks(ctx context.Context, _ SourceConfig, canon
 	return BacklinkResult{Posts: posts, HitsTotal: len(posts)}, nil
 }
 
-// LobstersConnector searches Lobsters discussions via its public JSON search endpoint.
+// LobstersConnector searches Lobsters discussions via its public JSON domain endpoint.
 type LobstersConnector struct {
 	baseURL string
 	client  *http.Client
@@ -170,14 +170,18 @@ func (c *LobstersConnector) SearchBacklinks(ctx context.Context, _ SourceConfig,
 	if target == "" {
 		return BacklinkResult{}, nil
 	}
+	parsed, err := url.Parse(strings.TrimSpace(canonicalURL))
+	if err != nil {
+		return BacklinkResult{}, nil
+	}
+	domain := strings.ToLower(strings.TrimPrefix(parsed.Hostname(), "www."))
+	if domain == "" {
+		return BacklinkResult{}, nil
+	}
 	if limit <= 0 || limit > 25 {
 		limit = 10
 	}
-	q := url.Values{
-		"q":    {canonicalURL},
-		"what": {"stories"},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/search.json?"+q.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/domains/"+url.PathEscape(domain)+".json", nil)
 	if err != nil {
 		return BacklinkResult{}, err
 	}
@@ -187,8 +191,12 @@ func (c *LobstersConnector) SearchBacklinks(ctx context.Context, _ SourceConfig,
 		return BacklinkResult{}, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		// Lobsters returns 404 for domains with zero submissions.
+		return BacklinkResult{}, nil
+	}
 	if resp.StatusCode != http.StatusOK {
-		return BacklinkResult{}, fmt.Errorf("lobsters search HTTP %d", resp.StatusCode)
+		return BacklinkResult{}, fmt.Errorf("lobsters domain lookup HTTP %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if err != nil {
