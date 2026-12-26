@@ -361,7 +361,7 @@ func (s *WebhookService) Emit(ctx context.Context, eventType, dedupeKey string, 
 		if !slices.Contains(wh.Events, eventType) {
 			continue
 		}
-		if wh.TopicID != nil && opts.TopicID > 0 && *wh.TopicID != opts.TopicID {
+		if wh.TopicID != nil && (opts.TopicID <= 0 || *wh.TopicID != opts.TopicID) {
 			continue
 		}
 		if wh.MinIndependentSources > 0 && eventType == WebhookEventStoryBreaking && opts.IndependentSources < wh.MinIndependentSources {
@@ -405,6 +405,9 @@ func (s *WebhookService) Emit(ctx context.Context, eventType, dedupeKey string, 
 			Event:       eventType,
 			PayloadJSON: string(payloadBytes),
 		}); err != nil {
+			if dedupeKey != "" {
+				_, _ = s.db.Exec(ctx, `DELETE FROM webhook_sent_events WHERE webhook_id = ? AND dedupe_key = ?`, wh.ID, dedupeKey)
+			}
 			return fmt.Errorf("enqueue webhook delivery: %w", err)
 		}
 	}
@@ -445,7 +448,13 @@ func (s *WebhookService) Deliver(ctx context.Context, p WebhookDeliverPayload) e
 		req.Header.Set("X-Edition-Signature", "sha256="+SignWebhookPayload(secret, []byte(p.PayloadJSON)))
 	}
 
-	resp, err := s.httpClient.Do(req)
+	// Do not follow redirects on webhook POSTs so 301/302 never convert POST
+	// to GET or forward X-Edition-Signature to another destination.
+	clientCopy := *s.httpClient
+	clientCopy.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	resp, err := clientCopy.Do(req)
 	if err != nil {
 		return s.recordDeliveryFailure(ctx, wh.ID, 0, "request failed", true)
 	}

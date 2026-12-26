@@ -322,7 +322,7 @@ func (s *MutationService) SetArticleSaved(ctx context.Context, articleID int64, 
 	if isSaved && s.webhooks != nil {
 		var title, url string
 		if err := s.db.QueryRow(ctx, `SELECT title, url FROM articles WHERE id = ?`, articleID).Scan(&title, &url); err == nil {
-			_ = s.webhooks.Emit(ctx, WebhookEventArticleSaved, fmt.Sprintf("saved:%d", articleID), map[string]any{
+			_ = s.webhooks.Emit(ctx, WebhookEventArticleSaved, "", map[string]any{
 				"article_id": articleID, "title": title, "url": url,
 			}, WebhookEmitOptions{})
 		}

@@ -41,6 +41,7 @@ type atomFeed struct {
 	Title   string      `xml:"title"`
 	ID      string      `xml:"id"`
 	Updated string      `xml:"updated"`
+	Author  *atomAuthor `xml:"author,omitempty"`
 	Link    []atomLink  `xml:"link,omitempty"`
 	Entries []atomEntry `xml:"entry,omitempty"`
 }
@@ -86,6 +87,7 @@ func (s *OutFeedService) EditionsAtom(ctx context.Context, cadence string, limit
 		Title:   "Edition — Front Page Digests",
 		ID:      s.feedID("editions"),
 		Updated: time.Now().UTC().Format(time.RFC3339),
+		Author:  &atomAuthor{Name: "Edition"},
 	}
 	if s.publicURL != "" {
 		feed.Link = []atomLink{{Href: s.publicURL, Rel: "alternate"}}
@@ -125,7 +127,9 @@ func (s *OutFeedService) SavedAtom(ctx context.Context, limit int) ([]byte, erro
 	}
 	rows, err := s.db.Query(ctx, `
 		SELECT a.id, a.title, a.url, COALESCE(a.author, ''), COALESCE(a.content_text, ''),
-		       COALESCE(a.extracted_text, ''), COALESCE(a.saved_at, a.published_at), a.published_at
+		       COALESCE(a.extracted_text, ''),
+		       CASE WHEN a.state_updated_at > COALESCE(a.saved_at, '') THEN a.state_updated_at ELSE COALESCE(a.saved_at, a.published_at) END,
+		       a.published_at
 		FROM articles a
 		WHERE a.is_saved = 1
 		ORDER BY COALESCE(a.saved_at, a.published_at) DESC, a.id DESC
@@ -186,6 +190,7 @@ func (s *OutFeedService) scanArticlesAtom(rows interface {
 		Title:   title,
 		ID:      feedID,
 		Updated: time.Now().UTC().Format(time.RFC3339),
+		Author:  &atomAuthor{Name: "Edition"},
 	}
 	if s.publicURL != "" {
 		feed.Link = []atomLink{{Href: s.publicURL, Rel: "alternate"}}

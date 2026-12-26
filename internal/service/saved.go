@@ -124,7 +124,7 @@ func (s *SavedService) SaveURL(ctx context.Context, input SaveURLInput) (SaveURL
 	if found {
 		res, err := s.saveExistingTarget(ctx, match, input, title, note)
 		if err == nil && s.webhooks != nil {
-			_ = s.webhooks.Emit(ctx, WebhookEventArticleSaved, fmt.Sprintf("saved:%d", res.Article.ID), map[string]any{
+			_ = s.webhooks.Emit(ctx, WebhookEventArticleSaved, "", map[string]any{
 				"article_id": res.Article.ID, "title": res.Article.Title, "url": res.Article.URL,
 			}, WebhookEmitOptions{})
 		}
@@ -132,7 +132,7 @@ func (s *SavedService) SaveURL(ctx context.Context, input SaveURLInput) (SaveURL
 	}
 	res, err := s.saveNewTarget(ctx, input, safeURL, canonical, title, note)
 	if err == nil && s.webhooks != nil {
-		_ = s.webhooks.Emit(ctx, WebhookEventArticleSaved, fmt.Sprintf("saved:%d", res.Article.ID), map[string]any{
+		_ = s.webhooks.Emit(ctx, WebhookEventArticleSaved, "", map[string]any{
 			"article_id": res.Article.ID, "title": res.Article.Title, "url": res.Article.URL,
 		}, WebhookEmitOptions{})
 	}
