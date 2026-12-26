@@ -32,9 +32,10 @@ const (
 	KindTopicAssign     = "topic_assign"
 	KindTopicDiscover   = "topic_discover"
 	KindTopicBackfill   = "topic_backfill"
-	KindRankRefresh     = "rank_refresh"
-	KindEditionGenerate = "edition_generate"
-	KindRetentionPrune  = "retention_prune"
+	KindRankRefresh           = "rank_refresh"
+	KindEditionGenerate       = "edition_generate"
+	KindWeeklyEditionGenerate = "weekly_edition_generate"
+	KindRetentionPrune        = "retention_prune"
 )
 
 const (

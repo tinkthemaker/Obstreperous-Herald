@@ -38,6 +38,30 @@ const (
 // of holding a job worker.
 const maxRetryAfter = 60 * time.Second
 
+// ErrBudgetExceeded is returned when the configured daily AI token budget has
+// been reached. Clients wrap it as transient so background jobs pause and
+// resume after UTC midnight instead of dead-lettering.
+var ErrBudgetExceeded = errors.New("ai daily token budget exceeded")
+
+// UsageEvent describes one completed logical AI call (across internal retries).
+type UsageEvent struct {
+	Role         string
+	Provider     string
+	Model        string
+	StatusCode   int
+	InputTokens  int
+	OutputTokens int
+	LatencyMs    int64
+	Err          error
+}
+
+// UsageHook records completed AI requests.
+type UsageHook func(UsageEvent)
+
+// BudgetCheck returns an error (typically ErrBudgetExceeded) when the caller
+// should not send another AI request.
+type BudgetCheck func(context.Context) error
+
 // Client is a LunaRoute API client. It is safe for concurrent use.
 type Client struct {
 	baseURL    string
@@ -47,7 +71,10 @@ type Client struct {
 	sem chan struct{}
 	// label prefixes every error this client returns, so a failure names the
 	// provider that produced it.
-	label string
+	label       string
+	role        string
+	usageHook   UsageHook
+	budgetCheck BudgetCheck
 }
 
 // NewClient returns a client for baseURL, which must include the API version
@@ -86,6 +113,19 @@ func (c *Client) SetMaxConcurrent(n int) {
 	c.sem = make(chan struct{}, n)
 }
 
+// SetUsageHook attaches a telemetry callback invoked once per logical request
+// with the role, provider label, model, status, token usage, and latency.
+func (c *Client) SetUsageHook(role string, hook UsageHook) {
+	c.role = role
+	c.usageHook = hook
+}
+
+// SetBudgetCheck installs a pre-flight budget check called before each request.
+// Errors are wrapped as transient so jobs delay rather than dead-lettering.
+func (c *Client) SetBudgetCheck(fn BudgetCheck) {
+	c.budgetCheck = fn
+}
+
 // do sends one JSON POST to path and returns the body of a successful
 // response, retrying transient failures up to maxAttempts total attempts.
 func (c *Client) do(ctx context.Context, path string, payload any) ([]byte, error) {
@@ -93,15 +133,28 @@ func (c *Client) do(ctx context.Context, path string, payload any) ([]byte, erro
 	if err != nil {
 		return nil, c.errorf("encode %s request: %w", path, err)
 	}
+	modelName := extractRequestModel(body)
+	if c.budgetCheck != nil {
+		if err := c.budgetCheck(ctx); err != nil {
+			budgetErr := &model.TransientError{Err: c.errorf("%w", err)}
+			c.emitUsage(modelName, 0, nil, 0, budgetErr)
+			return nil, budgetErr
+		}
+	}
 	url := c.baseURL + path
+	started := time.Now()
 
 	var lastErr error
+	var lastStatus int
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		status, header, respBody, err := c.send(ctx, url, body)
 		if err != nil {
+			c.emitUsage(modelName, status, nil, time.Since(started), err)
 			return nil, err
 		}
+		lastStatus = status
 		if status >= http.StatusOK && status < http.StatusMultipleChoices {
+			c.emitUsage(modelName, status, respBody, time.Since(started), nil)
 			return respBody, nil
 		}
 
@@ -110,6 +163,7 @@ func (c *Client) do(ctx context.Context, path string, payload any) ([]byte, erro
 			apiErr = &model.TransientError{Err: apiErr}
 		}
 		if !isRetryableStatus(status) || isQuotaExhausted(status, respBody) {
+			c.emitUsage(modelName, status, nil, time.Since(started), apiErr)
 			return nil, apiErr
 		}
 		lastErr = apiErr
@@ -120,18 +174,66 @@ func (c *Client) do(ctx context.Context, path string, payload any) ([]byte, erro
 		delay := retryBackoff(attempt)
 		if d, ok := parseRetryAfter(header.Get("Retry-After")); ok {
 			if d > maxRetryAfter {
-				return nil, fmt.Errorf("%w (Retry-After %s exceeds %s; not retried)", apiErr, d.Round(time.Second), maxRetryAfter)
+				tooLongErr := fmt.Errorf("%w (Retry-After %s exceeds %s; not retried)", apiErr, d.Round(time.Second), maxRetryAfter)
+				c.emitUsage(modelName, status, nil, time.Since(started), tooLongErr)
+				return nil, tooLongErr
 			}
 			delay = d
 		}
 		if err := sleepContext(ctx, delay); err != nil {
 			if errors.Is(err, context.Canceled) {
+				c.emitUsage(modelName, status, nil, time.Since(started), err)
 				return nil, err
 			}
-			return nil, fmt.Errorf("%w (%w while waiting to retry)", lastErr, err)
+			waitErr := fmt.Errorf("%w (%w while waiting to retry)", lastErr, err)
+			c.emitUsage(modelName, status, nil, time.Since(started), waitErr)
+			return nil, waitErr
 		}
 	}
+	c.emitUsage(modelName, lastStatus, nil, time.Since(started), lastErr)
 	return nil, lastErr
+}
+
+func (c *Client) emitUsage(modelName string, status int, respBody []byte, elapsed time.Duration, err error) {
+	if c.usageHook == nil {
+		return
+	}
+	inTok, outTok := 0, 0
+	if len(respBody) > 0 {
+		var envelope struct {
+			Usage json.RawMessage `json:"usage"`
+		}
+		if json.Unmarshal(respBody, &envelope) == nil && len(envelope.Usage) > 0 {
+			inTok = reportedTokens(envelope.Usage, "input_tokens")
+			if inTok == 0 {
+				inTok = reportedTokens(envelope.Usage, "prompt_tokens")
+			}
+			outTok = reportedTokens(envelope.Usage, "output_tokens")
+			if outTok == 0 {
+				outTok = reportedTokens(envelope.Usage, "completion_tokens")
+			}
+		}
+	}
+	c.usageHook(UsageEvent{
+		Role:         c.role,
+		Provider:     c.label,
+		Model:        modelName,
+		StatusCode:   status,
+		InputTokens:  inTok,
+		OutputTokens: outTok,
+		LatencyMs:    elapsed.Milliseconds(),
+		Err:          err,
+	})
+}
+
+func extractRequestModel(body []byte) string {
+	var envelope struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(body, &envelope) == nil {
+		return envelope.Model
+	}
+	return ""
 }
 
 // postJSON encodes request, POSTs it to path, and decodes the response into

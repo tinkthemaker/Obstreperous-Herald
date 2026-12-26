@@ -460,7 +460,9 @@ export function queryLocalStream(
         rank_score: computeRankScore(
           cluster.affinity_score,
           cluster.published_at,
-          cluster.distinct_feed_count,
+          cluster.independent_source_count != null && cluster.independent_source_count > 0
+            ? cluster.independent_source_count
+            : cluster.distinct_feed_count,
           nowMs,
           cluster.followed_sharer_count ?? 0,
         ),

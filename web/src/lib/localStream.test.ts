@@ -703,4 +703,54 @@ describe('computeRankScore', () => {
       9,
     )
   })
+
+  it('prefers independent_source_count over distinct_feed_count and falls back when unset', () => {
+    const publishedAt = '2026-11-28T11:00:00Z'
+    const testCorpus: LocalCorpus = {
+      ...baseCorpus,
+      clusters: [
+        {
+          ...cluster,
+          id: 201,
+          headline: 'Syndicated cluster',
+          distinct_feed_count: 6,
+          independent_source_count: 2,
+          article_ids: [10],
+        },
+        {
+          ...cluster,
+          id: 202,
+          headline: 'Independent cluster',
+          distinct_feed_count: 4,
+          independent_source_count: 4,
+          article_ids: [11],
+        },
+        {
+          ...cluster,
+          id: 203,
+          headline: 'Uncounted cluster',
+          distinct_feed_count: 3,
+          independent_source_count: undefined,
+          article_ids: [12],
+        },
+      ],
+      articles: [
+        makeArticle(10, { feed_id: 1, published_at: publishedAt }),
+        makeArticle(11, { feed_id: 2, published_at: publishedAt }),
+        makeArticle(12, { feed_id: 3, published_at: publishedAt }),
+      ],
+    }
+
+    const result = queryLocalStream(
+      testCorpus,
+      { scope: 'all', sort: 'ranked', filter: 'unread' },
+      NOW,
+    )
+    expect(result.page.items.map((i) => i.id)).toEqual([202, 203, 201])
+    const uncounted = result.page.items.find((i) => i.id === 203)!
+    expect(uncounted.rank_score).toBeCloseTo(
+      computeRankScore(cluster.affinity_score, cluster.published_at, 3, NOW, 0),
+      9,
+    )
+  })
 })

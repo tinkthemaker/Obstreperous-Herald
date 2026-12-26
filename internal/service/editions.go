@@ -78,11 +78,21 @@ ORDER BY b.sort_order, b.id`
 // nil, whether a generation job is pending or running, and whether AI is
 // configured on this server.
 func (s *EditionService) GetLatest(ctx context.Context) (*model.LatestEditionResponse, error) {
-	generating, err := s.editionGenerating(ctx)
+	return s.GetLatestByCadence(ctx, "edition")
+}
+
+// GetLatestByCadence returns the latest edition envelope for the requested
+// cadence ("edition" or "weekly"). An empty cadence defaults to "edition".
+func (s *EditionService) GetLatestByCadence(ctx context.Context, cadence string) (*model.LatestEditionResponse, error) {
+	cadence, jobKind, err := normalizeEditionCadence(cadence, false)
 	if err != nil {
 		return nil, err
 	}
-	edition, err := s.loadLatestEdition(ctx)
+	generating, err := s.editionGeneratingKind(ctx, jobKind)
+	if err != nil {
+		return nil, err
+	}
+	edition, err := s.loadLatestEditionByCadence(ctx, cadence)
 	if err != nil {
 		return nil, err
 	}
@@ -113,6 +123,16 @@ func (s *EditionService) GetLatestEditionIfNewer(ctx context.Context, since *tim
 // ListEditions returns the most recent dated edition headers. The limit
 // defaults to 30 and is clamped to 100.
 func (s *EditionService) ListEditions(ctx context.Context, limit int) ([]model.EditionSummary, error) {
+	return s.ListEditionsByCadence(ctx, "edition", limit)
+}
+
+// ListEditionsByCadence returns recent edition headers filtered by cadence
+// ("edition", "weekly", or "all"). An empty cadence defaults to "edition".
+func (s *EditionService) ListEditionsByCadence(ctx context.Context, cadence string, limit int) ([]model.EditionSummary, error) {
+	cadence, _, err := normalizeEditionCadence(cadence, true)
+	if err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = editionListDefaultLimit
 	}
@@ -120,12 +140,26 @@ func (s *EditionService) ListEditions(ctx context.Context, limit int) ([]model.E
 		limit = editionListMaxLimit
 	}
 
-	rows, err := s.db.Query(ctx, `
-		SELECT id, cadence, title, period_start, period_end, source_article_count, created_at
-		FROM editions
-		WHERE cadence = 'edition'
-		ORDER BY period_end DESC, id DESC
-		LIMIT ?`, limit)
+	var rowsQuery string
+	var args []any
+	if cadence == "all" {
+		rowsQuery = `
+			SELECT id, cadence, title, period_start, period_end, source_article_count, created_at
+			FROM editions
+			ORDER BY period_end DESC, id DESC
+			LIMIT ?`
+		args = []any{limit}
+	} else {
+		rowsQuery = `
+			SELECT id, cadence, title, period_start, period_end, source_article_count, created_at
+			FROM editions
+			WHERE cadence = ?
+			ORDER BY period_end DESC, id DESC
+			LIMIT ?`
+		args = []any{cadence, limit}
+	}
+
+	rows, err := s.db.Query(ctx, rowsQuery, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list editions: %w", err)
 	}
@@ -168,10 +202,19 @@ func (s *EditionService) GetEdition(ctx context.Context, id int64) (*model.Editi
 // pending or running. It returns "queued" or "already_running", and
 // ErrUnavailable when AI or the job queue is not configured.
 func (s *EditionService) RequestRefresh(ctx context.Context) (string, error) {
+	return s.RequestRefreshByCadence(ctx, "edition")
+}
+
+// RequestRefreshByCadence queues generation for "edition" or "weekly".
+func (s *EditionService) RequestRefreshByCadence(ctx context.Context, cadence string) (string, error) {
 	if !s.aiEnabled || s.queue == nil {
 		return "", ErrUnavailable
 	}
-	generating, err := s.editionGenerating(ctx)
+	_, jobKind, err := normalizeEditionCadence(cadence, false)
+	if err != nil {
+		return "", err
+	}
+	generating, err := s.editionGeneratingKind(ctx, jobKind)
 	if err != nil {
 		return "", err
 	}
@@ -182,7 +225,7 @@ func (s *EditionService) RequestRefresh(ctx context.Context) (string, error) {
 	now := db.Now()
 	res, err := s.db.Exec(ctx, `
 		UPDATE jobs SET run_after = ? WHERE kind = ? AND status = 'pending' AND run_after > ?`,
-		now, jobs.KindEditionGenerate, now)
+		now, jobKind, now)
 	if err != nil {
 		return "", fmt.Errorf("run delayed edition generation: %w", err)
 	}
@@ -191,31 +234,51 @@ func (s *EditionService) RequestRefresh(ctx context.Context) (string, error) {
 	} else if resumed > 0 {
 		return "queued", nil
 	}
-	if err := s.queue.Enqueue(ctx, jobs.KindEditionGenerate, "", struct{}{}); err != nil {
+	if err := s.queue.Enqueue(ctx, jobKind, "", struct{}{}); err != nil {
 		return "", fmt.Errorf("enqueue edition generation: %w", err)
 	}
 	return "queued", nil
 }
 
-// editionGenerating reports whether a generation job is running or about to
-// run. A job waiting for a later retry does not count.
-func (s *EditionService) editionGenerating(ctx context.Context) (bool, error) {
+func normalizeEditionCadence(raw string, allowAll bool) (string, string, error) {
+	switch raw {
+	case "", "edition":
+		return "edition", jobs.KindEditionGenerate, nil
+	case "weekly":
+		return "weekly", jobs.KindWeeklyEditionGenerate, nil
+	case "all":
+		if allowAll {
+			return "all", "", nil
+		}
+		return "", "", ErrInvalidInput
+	default:
+		return "", "", ErrInvalidInput
+	}
+}
+
+// editionGeneratingKind reports whether a generation job of kind is running or
+// about to run. A job waiting for a later retry does not count.
+func (s *EditionService) editionGeneratingKind(ctx context.Context, jobKind string) (bool, error) {
 	var generating bool
 	if err := s.db.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM jobs
 			WHERE kind = ? AND (status = 'running' OR (status = 'pending' AND run_after <= ?))
-		)`, jobs.KindEditionGenerate, db.Now()).Scan(&generating); err != nil {
+		)`, jobKind, db.Now()).Scan(&generating); err != nil {
 		return false, fmt.Errorf("check edition generation job: %w", err)
 	}
 	return generating, nil
 }
 
 func (s *EditionService) loadLatestEdition(ctx context.Context) (*model.Edition, error) {
+	return s.loadLatestEditionByCadence(ctx, "edition")
+}
+
+func (s *EditionService) loadLatestEditionByCadence(ctx context.Context, cadence string) (*model.Edition, error) {
 	edition, err := scanEdition(s.db.QueryRow(ctx, editionSelectSQL+`
-		WHERE cadence = 'edition'
+		WHERE cadence = ?
 		ORDER BY period_end DESC, id DESC
-		LIMIT 1`))
+		LIMIT 1`, cadence))
 	if errors.Is(err, db.ErrNoRows) {
 		return nil, nil
 	}
