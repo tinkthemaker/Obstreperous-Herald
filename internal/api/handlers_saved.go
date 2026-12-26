@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 
 	"github.com/obra/edition/internal/model"
@@ -96,4 +97,26 @@ func (h *handlers) deleteSaved(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// savedMarkdown exports one saved article as Markdown with YAML frontmatter.
+func (h *handlers) savedMarkdown(w http.ResponseWriter, r *http.Request) {
+	if h.saved == nil {
+		WriteError(w, http.StatusServiceUnavailable, "saved unavailable")
+		return
+	}
+	id, ok := pathID(w, r)
+	if !ok {
+		return
+	}
+	filename, md, err := h.saved.ExportMarkdown(r.Context(), id)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(md))
 }

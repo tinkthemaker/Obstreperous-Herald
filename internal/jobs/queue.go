@@ -36,6 +36,7 @@ const (
 	KindEditionGenerate       = "edition_generate"
 	KindWeeklyEditionGenerate = "weekly_edition_generate"
 	KindRetentionPrune        = "retention_prune"
+	KindWebhookDeliver        = "webhook_deliver"
 )
 
 const (

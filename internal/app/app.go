@@ -107,6 +107,8 @@ type App struct {
 	Coverage         *service.CoverageService
 	PromptService    *service.PromptService
 	AIUsage          *service.AIUsageService
+	Webhooks         *service.WebhookService
+	OutFeeds         *service.OutFeedService
 	Comparisons      *service.ComparisonService
 	Social           *service.SocialService
 	Retention        *service.RetentionService
@@ -295,7 +297,14 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 		topicService = topicService.WithPreviewer(topics)
 	}
 	tokenService := service.NewTokenService(d)
-	savedService := service.NewSavedService(d, httpClient, queue, stream, aiReady)
+	webhookHTTP := feeds.NewSafeHTTPClient(15*time.Second, cfg.AllowPrivateFeeds)
+	if o.httpClient != nil {
+		webhookHTTP = o.httpClient
+	}
+	webhookService := service.NewWebhookService(d, webhookHTTP, queue)
+	outFeedService := service.NewOutFeedService(d, editionService, cfg.PublicURL)
+	savedService := service.NewSavedService(d, httpClient, queue, stream, aiReady).WithWebhooks(webhookService)
+	mutations = mutations.WithWebhooks(webhookService)
 
 	authService := service.NewAuthService(d)
 	sessionSecret := cfg.SessionSecret
@@ -379,6 +388,8 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 		AIUsage:              aiUsage,
 		AIDailyTokenBudget:   cfg.AIDailyTokenBudget,
 		Saved:                savedService,
+		Webhooks:             webhookService,
+		OutFeeds:             outFeedService,
 		Search:               searchService,
 		Tokens:               tokenService,
 		Social:               socialService,
@@ -409,6 +420,8 @@ func New(ctx context.Context, cfg config.Config, opts ...Option) (*App, error) {
 		Coverage:         coverageService,
 		PromptService:    promptService,
 		AIUsage:          aiUsage,
+		Webhooks:         webhookService,
+		OutFeeds:         outFeedService,
 		Comparisons:      comparisonService,
 		Social:           socialService,
 		Retention:        retentionService,
@@ -649,6 +662,14 @@ func (a *App) registerHandlers() {
 			return fmt.Errorf("generate edition: %w", err)
 		}
 		slog.Info("edition generated", "edition_id", edition.ID, "title", edition.Title)
+		if a.Webhooks != nil {
+			if whErr := a.Webhooks.Emit(ctx, service.WebhookEventEditionGenerated, fmt.Sprintf("edition:%d", edition.ID), map[string]any{
+				"edition_id": edition.ID, "cadence": edition.Cadence, "title": edition.Title,
+				"source_article_count": edition.SourceArticleCount,
+			}, service.WebhookEmitOptions{}); whErr != nil {
+				slog.Warn("emit edition webhook failed", "edition_id", edition.ID, "error", whErr)
+			}
+		}
 		return nil
 	})
 
@@ -662,7 +683,23 @@ func (a *App) registerHandlers() {
 			return fmt.Errorf("generate weekly edition: %w", err)
 		}
 		slog.Info("weekly edition generated", "edition_id", edition.ID, "title", edition.Title)
+		if a.Webhooks != nil {
+			if whErr := a.Webhooks.Emit(ctx, service.WebhookEventEditionGenerated, fmt.Sprintf("edition:%d", edition.ID), map[string]any{
+				"edition_id": edition.ID, "cadence": edition.Cadence, "title": edition.Title,
+				"source_article_count": edition.SourceArticleCount,
+			}, service.WebhookEmitOptions{}); whErr != nil {
+				slog.Warn("emit weekly edition webhook failed", "edition_id", edition.ID, "error", whErr)
+			}
+		}
 		return nil
+	})
+
+	a.Queue.Register(jobs.KindWebhookDeliver, func(ctx context.Context, payload []byte) error {
+		var p service.WebhookDeliverPayload
+		if err := decodeJobPayload(payload, &p); err != nil {
+			return err
+		}
+		return a.Webhooks.Deliver(ctx, p)
 	})
 
 	a.Queue.Register(service.JobKindSocialFollowsSync, func(ctx context.Context, payload []byte) error {

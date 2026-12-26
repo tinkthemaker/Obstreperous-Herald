@@ -15,14 +15,21 @@ import (
 // Edition's canonical SQLite tables. Methods return domain sentinel errors
 // when a target does not exist or a request is malformed.
 type MutationService struct {
-	db     *db.DB
-	ranker model.ScoreRecomputer
+	db       *db.DB
+	ranker   model.ScoreRecomputer
+	webhooks *WebhookService
 }
 
 // NewMutationService returns a mutation service backed by d. ranker may be
 // nil, in which case feedback changes skip score recomputation.
 func NewMutationService(d *db.DB, ranker model.ScoreRecomputer) *MutationService {
 	return &MutationService{db: d, ranker: ranker}
+}
+
+// WithWebhooks attaches outbound webhook emission on saved articles.
+func (s *MutationService) WithWebhooks(webhooks *WebhookService) *MutationService {
+	s.webhooks = webhooks
+	return s
 }
 
 // SetArticleRead marks one article read or unread, updating read_at and
@@ -311,6 +318,14 @@ func (s *MutationService) SetArticleSaved(ctx context.Context, articleID int64, 
 	}
 	if n == 0 {
 		return ErrNotFound
+	}
+	if isSaved && s.webhooks != nil {
+		var title, url string
+		if err := s.db.QueryRow(ctx, `SELECT title, url FROM articles WHERE id = ?`, articleID).Scan(&title, &url); err == nil {
+			_ = s.webhooks.Emit(ctx, WebhookEventArticleSaved, "", map[string]any{
+				"article_id": articleID, "title": title, "url": url,
+			}, WebhookEmitOptions{})
+		}
 	}
 	return nil
 }

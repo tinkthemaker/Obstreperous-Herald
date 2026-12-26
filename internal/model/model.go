@@ -902,3 +902,30 @@ type FeedHealthResponse struct {
 	Summary   FeedHealthSummary `json:"summary"`
 	Feeds     []FeedHealthItem  `json:"feeds"`
 }
+
+// Webhook describes one outbound signed webhook subscription. Plaintext signing
+// secrets are never returned by the API.
+type Webhook struct {
+	ID                    int64      `json:"id"`
+	Name                  string     `json:"name"`
+	URL                   string     `json:"url"`
+	HasSecret             bool       `json:"has_secret"`
+	Events                []string   `json:"events"`
+	TopicID               *int64     `json:"topic_id,omitempty"`
+	MinIndependentSources int        `json:"min_independent_sources"`
+	Enabled               bool       `json:"enabled"`
+	LastStatus            *int       `json:"last_status,omitempty"`
+	LastError             string     `json:"last_error,omitempty"`
+	LastDeliveredAt       *time.Time `json:"last_delivered_at,omitempty"`
+	FailureCount          int        `json:"failure_count"`
+	CreatedAt             time.Time  `json:"created_at"`
+	UpdatedAt             time.Time  `json:"updated_at"`
+}
+
+// WebhookEventPayload is the JSON body POSTed to outbound webhooks.
+type WebhookEventPayload struct {
+	ID         string `json:"id"`
+	Event      string `json:"event"`
+	OccurredAt string `json:"occurred_at"`
+	Data       any    `json:"data"`
+}

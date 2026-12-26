@@ -2,9 +2,12 @@
 
 All notable user-facing changes to Edition are documented here. **Settings -> Releases** renders these release notes directly from this file, including offline.
 
-## 2026-12-26: Independent-Source Ranking, Wall-Clock Schedules, AI Usage Ledger, Online Backup, Rules, and Feed Health
+## 2026-12-26: Independent-Source Ranking, Wall-Clock Schedules, AI Usage Ledger, Online Backup, Rules, Feed Health, Webhooks, Atom Outfeeds, and Markdown Export
 
 ### Added
+- **Outbound signed webhooks:** Migration `015_webhooks.sql` adds encrypted-secret HMAC-SHA256 webhooks (`X-Edition-Signature: sha256=...`) delivered through the SSRF-safe HTTP client and durable job queue (`edition.generated`, `story.breaking`, `topic.matched`, `article.saved`, `feed.failing`). Manage via session-authenticated `/api/webhooks` and `POST /api/webhooks/{id}/test`.
+- **Saved-to-Markdown export:** `GET /api/saved/{id}/markdown` exports a saved article with valid YAML frontmatter, personal notes, topics, and clean readable body text.
+- **Outbound Atom 1.0 feeds:** Authenticated `/feeds/out/editions.xml`, `/feeds/out/saved.xml`, and `/feeds/out/topic/{slug}.xml` expose Edition's digests, bookmarks, and topic streams as standards-compliant Atom feeds.
 - **Pre-AI filter and routing rules:** Added deterministic `feed_rules` (`title_regex`, `url_regex`, `author_regex`, `min_words`, `max_words`) with actions `drop_before_embed`, `auto_mark_read`, `auto_save`, and `assign_topic`, applied in the poller before hydration/embedding. Manage and dry-run them via `/api/rules` and `POST /api/rules/preview`.
 - **Feed health diagnostics and self-healing:** Added `GET /api/feeds/health?stale_days=90` classifying subscribed feeds as `healthy`, `failing`, `stale`, or `paused`. The poller now auto-updates `feeds.url` on permanent `301`/`308` redirects (preserving SSRF guards) and attempts unambiguous RSS rediscovery on the 3rd consecutive `404`.
 - **Wall-clock edition schedules and weekly cadence:** Configure `EDITION_SCHEDULE` (comma-separated `HH:MM` in `EDITION_TIMEZONE`) for predictable daily editions, `EDITION_WEEKLY_SCHEDULE` (for example `sun 08:00`) for a 7-day weekly digest (`?cadence=weekly` on `/api/editions`, `/api/editions/latest`, and `/api/editions/refresh`), and `EDITION_LLM_CONCURRENCY` to cap concurrent topic brief and LLM calls.
