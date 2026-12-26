@@ -270,6 +270,7 @@ var derivedSQLiteTables = map[string]bool{
 	"prompt_overrides":        true, // SQLite-only settings; Postgres has no source rows
 	"story_comparisons":       true, // SQLite-only AI output; Postgres has no source rows
 	"ai_usage_daily":          true, // SQLite-only AI telemetry; Postgres has no source rows
+	"feed_rules":              true, // SQLite-only pre-AI rules; Postgres has no source rows
 	"api_tokens":              true, // SQLite-only API tokens; Postgres has no source rows
 	"app_settings":            true, // SQLite-only settings; Postgres has no source rows
 	"users":                   true, // SQLite-only accounts; Postgres has no source rows

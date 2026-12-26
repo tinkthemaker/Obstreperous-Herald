@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/obra/edition/internal/model"
@@ -18,6 +19,26 @@ func (h *handlers) listFeeds(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	WriteJSON(w, http.StatusOK, feeds)
+}
+
+// feedsHealth returns diagnostic health status for every subscribed feed.
+func (h *handlers) feedsHealth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	staleDays := 0
+	if raw := r.URL.Query().Get("stale_days"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed <= 0 {
+			WriteError(w, http.StatusBadRequest, "invalid stale_days")
+			return
+		}
+		staleDays = parsed
+	}
+	report, err := h.feeds.GetFeedsHealth(r.Context(), staleDays)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	WriteJSON(w, http.StatusOK, report)
 }
 
 // discoverFeeds asks the configured discoverer which feeds a site serves.

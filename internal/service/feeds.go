@@ -454,6 +454,80 @@ func (s *FeedService) GetHealth(ctx context.Context) (*model.HealthStatus, error
 	return status, nil
 }
 
+// GetFeedsHealth classifies every subscribed non-system feed as healthy,
+// failing, stale, or paused. staleDays defaults to 90 and is clamped to
+// [1, 3650].
+func (s *FeedService) GetFeedsHealth(ctx context.Context, staleDays int) (*model.FeedHealthResponse, error) {
+	if staleDays <= 0 {
+		staleDays = 90
+	} else if staleDays > 3650 {
+		staleDays = 3650
+	}
+	now := time.Now().UTC()
+	cutoff30d := db.FormatTime(now.Add(-30 * 24 * time.Hour))
+	staleCutoff := now.Add(-time.Duration(staleDays) * 24 * time.Hour)
+
+	rows, err := s.db.Query(ctx, `
+		SELECT f.id, f.title, f.url, COALESCE(f.site_url, ''), f.kind,
+		       f.paused, f.error_count, COALESCE(f.last_error, ''),
+		       f.last_polled_at, f.next_poll_at,
+		       (SELECT MAX(a.published_at) FROM articles a WHERE a.feed_id = f.id),
+		       (SELECT COUNT(*) FROM articles a WHERE a.feed_id = f.id AND a.published_at >= ?)
+		FROM feeds f
+		WHERE f.kind NOT IN ('manual', 'social') AND f.unsubscribed_at IS NULL
+		ORDER BY f.error_count DESC, lower(f.title), f.id`, cutoff30d)
+	if err != nil {
+		return nil, fmt.Errorf("query feed health: %w", err)
+	}
+	defer rows.Close()
+
+	resp := &model.FeedHealthResponse{
+		StaleDays: staleDays,
+		Feeds:     make([]model.FeedHealthItem, 0),
+	}
+	for rows.Next() {
+		var item model.FeedHealthItem
+		if err := rows.Scan(
+			&item.ID, &item.Title, &item.URL, &item.SiteURL, &item.Kind,
+			&item.Paused, &item.ErrorCount, &item.LastError,
+			db.ScanNullTime(&item.LastPolledAt), db.ScanNullTime(&item.NextPollAt),
+			db.ScanNullTime(&item.LatestArticleAt), &item.ArticleCount30d,
+		); err != nil {
+			return nil, fmt.Errorf("scan feed health row: %w", err)
+		}
+		if item.LatestArticleAt != nil {
+			days := int(now.Sub(item.LatestArticleAt.UTC()).Hours() / 24)
+			if days < 0 {
+				days = 0
+			}
+			item.DaysSincePost = &days
+		}
+		resp.Summary.Total++
+		switch {
+		case item.Paused:
+			item.Status = "paused"
+			resp.Summary.Paused++
+		case item.ErrorCount > 0:
+			item.Status = "failing"
+			resp.Summary.Failing++
+		case item.LatestArticleAt != nil && item.LatestArticleAt.Before(staleCutoff):
+			item.Status = "stale"
+			resp.Summary.Stale++
+		case item.LatestArticleAt == nil && item.LastPolledAt != nil:
+			item.Status = "stale"
+			resp.Summary.Stale++
+		default:
+			item.Status = "healthy"
+			resp.Summary.Healthy++
+		}
+		resp.Feeds = append(resp.Feeds, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate feed health rows: %w", err)
+	}
+	return resp, nil
+}
+
 // feedWriteError maps SQLite constraint violations to the service
 // sentinels callers expect: a duplicate feed URL is a conflict, and an
 // unknown category id is invalid input.
