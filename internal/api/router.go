@@ -40,6 +40,8 @@ type RouterDeps struct {
 	AIUsage              *service.AIUsageService
 	AIDailyTokenBudget   int64
 	Saved                *service.SavedService
+	Webhooks             *service.WebhookService
+	OutFeeds             *service.OutFeedService
 	Search               *service.SearchService
 	Tokens               *service.TokenService
 	Social               *service.SocialService
@@ -71,6 +73,8 @@ type handlers struct {
 	aiUsage              *service.AIUsageService
 	aiDailyTokenBudget   int64
 	saved                *service.SavedService
+	webhooks             *service.WebhookService
+	outFeeds             *service.OutFeedService
 	searchService        *service.SearchService
 	tokens               *service.TokenService
 	social               *service.SocialService
@@ -108,6 +112,8 @@ func NewRouter(deps RouterDeps) http.Handler {
 		aiUsage:              deps.AIUsage,
 		aiDailyTokenBudget:   deps.AIDailyTokenBudget,
 		saved:                deps.Saved,
+		webhooks:             deps.Webhooks,
+		outFeeds:             deps.OutFeeds,
 		searchService:        deps.Search,
 		tokens:               deps.Tokens,
 		social:               deps.Social,
@@ -177,9 +183,18 @@ func NewRouter(deps RouterDeps) http.Handler {
 	mux.Handle("PUT /api/settings/prompts/{key}", auth.RequireAuth(http.HandlerFunc(h.updatePrompt)))
 	mux.Handle("DELETE /api/settings/prompts/{key}", auth.RequireAuth(http.HandlerFunc(h.resetPrompt)))
 	mux.Handle("POST /api/saved", auth.RequireAuth(http.HandlerFunc(h.saveURL)))
+	mux.Handle("GET /api/saved/{id}/markdown", auth.RequireAuth(http.HandlerFunc(h.savedMarkdown)))
 	mux.Handle("PATCH /api/saved/{id}", auth.RequireAuth(http.HandlerFunc(h.updateSaved)))
 	mux.Handle("POST /api/saved/{id}/refetch", auth.RequireAuth(http.HandlerFunc(h.refetchSaved)))
 	mux.Handle("DELETE /api/saved/{id}", auth.RequireAuth(http.HandlerFunc(h.deleteSaved)))
+	mux.Handle("GET /feeds/out/editions.xml", auth.RequireAuth(http.HandlerFunc(h.outFeedEditions)))
+	mux.Handle("GET /feeds/out/saved.xml", auth.RequireAuth(http.HandlerFunc(h.outFeedSaved)))
+	mux.Handle("GET /feeds/out/topic/{slug}", auth.RequireAuth(http.HandlerFunc(h.outFeedTopic)))
+	mux.Handle("GET /api/webhooks", auth.RequireSession(http.HandlerFunc(h.listWebhooks)))
+	mux.Handle("POST /api/webhooks", auth.RequireSession(http.HandlerFunc(h.createWebhook)))
+	mux.Handle("PATCH /api/webhooks/{id}", auth.RequireSession(http.HandlerFunc(h.updateWebhook)))
+	mux.Handle("DELETE /api/webhooks/{id}", auth.RequireSession(http.HandlerFunc(h.deleteWebhook)))
+	mux.Handle("POST /api/webhooks/{id}/test", auth.RequireSession(http.HandlerFunc(h.testWebhook)))
 	mux.Handle("GET /api/stories/{kind}/{id}/voices", auth.RequireAuth(http.HandlerFunc(h.storyVoices)))
 	mux.Handle("POST /api/social/ingest", auth.RequireAuth(http.HandlerFunc(h.ingestSocialPosts)))
 	mux.Handle("GET /api/social/sources", auth.RequireSession(http.HandlerFunc(h.listSocialSources)))

@@ -39,6 +39,7 @@ type SavedService struct {
 	httpClient *http.Client
 	queue      model.JobEnqueuer
 	stream     *StreamService
+	webhooks   *WebhookService
 	aiReady    bool
 }
 
@@ -52,6 +53,12 @@ func NewSavedService(d *db.DB, httpClient *http.Client, queue model.JobEnqueuer,
 		stream = NewStreamService(d)
 	}
 	return &SavedService{db: d, httpClient: httpClient, queue: queue, stream: stream, aiReady: aiReady}
+}
+
+// WithWebhooks attaches outbound webhook emission on saved articles.
+func (s *SavedService) WithWebhooks(webhooks *WebhookService) *SavedService {
+	s.webhooks = webhooks
+	return s
 }
 
 // SaveURLInput is the request for saving one web URL.
@@ -115,9 +122,21 @@ func (s *SavedService) SaveURL(ctx context.Context, input SaveURLInput) (SaveURL
 		return SaveURLResult{}, err
 	}
 	if found {
-		return s.saveExistingTarget(ctx, match, input, title, note)
+		res, err := s.saveExistingTarget(ctx, match, input, title, note)
+		if err == nil && s.webhooks != nil {
+			_ = s.webhooks.Emit(ctx, WebhookEventArticleSaved, fmt.Sprintf("saved:%d", res.Article.ID), map[string]any{
+				"article_id": res.Article.ID, "title": res.Article.Title, "url": res.Article.URL,
+			}, WebhookEmitOptions{})
+		}
+		return res, err
 	}
-	return s.saveNewTarget(ctx, input, safeURL, canonical, title, note)
+	res, err := s.saveNewTarget(ctx, input, safeURL, canonical, title, note)
+	if err == nil && s.webhooks != nil {
+		_ = s.webhooks.Emit(ctx, WebhookEventArticleSaved, fmt.Sprintf("saved:%d", res.Article.ID), map[string]any{
+			"article_id": res.Article.ID, "title": res.Article.Title, "url": res.Article.URL,
+		}, WebhookEmitOptions{})
+	}
+	return res, err
 }
 
 // UpdateSaved edits the title and/or note of any saved article.
